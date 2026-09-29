@@ -1,0 +1,376 @@
+"""
+FastAPI layer over the existing LangGraph/Streamlit backend modules.
+
+Drop this file into the SAME folder as shared_backend.py, langgraph_backend.py,
+documents_backend.py, tasks_backend.py, kg_backend.py (your existing project
+root) — it imports them directly and changes none of their logic. Run with:
+
+    uvicorn api:app --reload --port 8000
+
+The React frontend (Vite dev server on :5173) talks to this over CORS.
+"""
+import json
+import os
+import queue
+import re
+import threading
+from typing import Any, Optional
+
+from fastapi import FastAPI, File, HTTPException, UploadFile
+from fastapi.middleware.cors import CORSMiddleware
+from fastapi.responses import FileResponse, StreamingResponse
+from langchain_core.messages import AIMessage, HumanMessage
+from langgraph.types import Command
+from pydantic import BaseModel
+
+from langgraph_backend import chatbot, delete_thread, maybe_generate_title, retrieve_all_threads
+from documents_backend import (
+    clear_all_documents,
+    list_documents,
+    remove_document,
+    upload_and_register,
+)
+from tasks_backend import (
+    delete_task,
+    distill_task_instructions,
+    generate_task_summary,
+    get_task,
+    infer_schema_from_message,
+    list_tasks,
+    save_task,
+    update_task,
+)
+from kg_backend import (
+    build_knowledge_graph_for_file,
+    delete_kg_for_file,
+    get_kg_for_file,
+    is_neo4j_configured,
+    list_kg_filenames,
+)
+
+app = FastAPI(title="Optima API")
+
+app.add_middleware(
+    CORSMiddleware,
+    allow_origins=["http://localhost:5173", "http://127.0.0.1:5173"],
+    allow_methods=["*"],
+    allow_headers=["*"],
+)
+
+THINK_START = "<think>"
+THINK_END = "</think>"
+
+
+def _split_on_tag(buffer: str, tag: str):
+    idx = buffer.find(tag)
+    if idx != -1:
+        return buffer[:idx], buffer[idx + len(tag):], True
+    max_hold = min(len(tag) - 1, len(buffer))
+    for i in range(max_hold, 0, -1):
+        if buffer.endswith(tag[:i]):
+            return buffer[:-i], buffer[-i:], False
+    return buffer, "", False
+
+
+def _sse(event_type: str, **data: Any) -> str:
+    return f"data: {json.dumps({'type': event_type, **data})}\n\n"
+
+
+def _stream_graph_events(graph_input, thread_id: str):
+    """Shared by /api/chat/stream (new message) and /api/chat/approve
+    (HITL resume) — both drive the same chatbot.stream() call, just with a
+    different input shape (a messages dict vs. a Command(resume=...))."""
+    config = {"configurable": {"thread_id": thread_id}}
+    in_think = False
+    buffer = ""
+    accumulated = ""
+    got_text = False
+
+    try:
+        for chunk, metadata in chatbot.stream(graph_input, config=config, stream_mode="messages"):
+            node = metadata.get("langgraph_node")
+
+            if node == "tools":
+                yield _sse("status", text="Checking a source...")
+                continue
+
+            if node not in ("chat_node", "task_passthrough"):
+                continue
+
+            token = chunk.content or ""
+            if not token:
+                continue
+            buffer += token
+
+            while True:
+                if in_think:
+                    _, buffer, found = _split_on_tag(buffer, THINK_END)
+                    if not found:
+                        break
+                    in_think = False
+                    continue
+                else:
+                    pre, buffer, found = _split_on_tag(buffer, THINK_START)
+                    if pre:
+                        got_text = True
+                        accumulated += pre
+                        yield _sse("token", text=pre)
+                    if found:
+                        in_think = True
+                        yield _sse("status", text="Thinking...")
+                        continue
+                    break
+
+        state = chatbot.get_state(config)
+        if state.next and state.tasks and state.tasks[0].interrupts:
+            payload = state.tasks[0].interrupts[0].value
+            yield _sse(
+                "interrupt",
+                tool_name=payload.get("tool_name"),
+                tool_args=payload.get("tool_args", {}),
+            )
+            return
+
+        if not got_text or not accumulated.strip():
+            fallback = "⚠️ The model didn't produce an answer. Try again."
+            yield _sse("token", text=fallback)
+            accumulated = fallback
+
+        title = maybe_generate_title(thread_id)
+        yield _sse("done", full_text=accumulated, title=title)
+
+    except Exception as e:
+        yield _sse("error", message=str(e))
+
+
+# ========== Chat ==========
+
+class ChatMessageIn(BaseModel):
+    thread_id: str
+    message: str
+
+
+@app.post("/api/chat/stream")
+def chat_stream(body: ChatMessageIn):
+    graph_input = {"messages": [HumanMessage(content=body.message)]}
+    return StreamingResponse(
+        _stream_graph_events(graph_input, body.thread_id), media_type="text/event-stream"
+    )
+
+
+class ApproveIn(BaseModel):
+    thread_id: str
+    action: str  # "approve" | "edit" | "skip"
+    args: Optional[dict] = None
+
+
+@app.post("/api/chat/approve")
+def chat_approve(body: ApproveIn):
+    if body.action == "approve":
+        decision = {"action": "approve"}
+    elif body.action == "edit":
+        decision = {"action": "edit", "args": body.args or {}}
+    else:
+        decision = {"action": "skip"}
+    return StreamingResponse(
+        _stream_graph_events(Command(resume=decision), body.thread_id),
+        media_type="text/event-stream",
+    )
+
+
+# ========== Threads ==========
+
+@app.get("/api/threads")
+def threads_list():
+    return retrieve_all_threads()
+
+
+@app.delete("/api/threads/{thread_id}")
+def threads_delete(thread_id: str):
+    delete_thread(thread_id)
+    return {"ok": True}
+
+
+@app.get("/api/threads/{thread_id}/messages")
+def threads_messages(thread_id: str):
+    config = {"configurable": {"thread_id": thread_id}}
+    state = chatbot.get_state(config)
+    messages = state.values.get("messages", []) if state.values else []
+    result = []
+    for m in messages:
+        if isinstance(m, HumanMessage):
+            result.append({"role": "user", "content": m.content or ""})
+        elif isinstance(m, AIMessage):
+            content = m.content or ""
+            if not content:
+                continue
+            content = re.sub(r"<think>.*?</think>", "", content, flags=re.DOTALL).strip()
+            if content:
+                result.append({"role": "assistant", "content": content})
+    return result
+
+
+@app.post("/api/threads/{thread_id}/finalize-title")
+def threads_finalize_title(thread_id: str):
+    title = maybe_generate_title(thread_id, force=True)
+    return {"title": title}
+
+
+class NoteFileIn(BaseModel):
+    filename: str
+
+
+@app.post("/api/threads/{thread_id}/note-file")
+def threads_note_file(thread_id: str, body: NoteFileIn):
+    note = f"📎 Uploaded '{body.filename}' to this conversation."
+    config = {"configurable": {"thread_id": thread_id}}
+    chatbot.update_state(config, {"messages": [HumanMessage(content=note)]})
+    return {"role": "user", "content": note}
+
+
+# ========== Documents (Space) ==========
+
+@app.get("/api/documents")
+def documents_list():
+    return list_documents()
+
+
+@app.post("/api/documents")
+async def documents_upload(file: UploadFile = File(...)):
+    content = await file.read()
+    try:
+        num_chunks = upload_and_register(file.filename, content)
+    except Exception as e:
+        raise HTTPException(400, str(e))
+    return {"filename": file.filename, "rag_chunks": num_chunks}
+
+
+@app.get("/api/documents/{filename}/download")
+def documents_download(filename: str):
+    doc = next((d for d in list_documents() if d["filename"] == filename), None)
+    if not doc or not os.path.exists(doc["file_path"]):
+        raise HTTPException(404, "File not found")
+    return FileResponse(doc["file_path"], filename=filename)
+
+
+@app.delete("/api/documents/{filename}")
+def documents_delete(filename: str):
+    remove_document(filename)
+    return {"ok": True}
+
+
+@app.delete("/api/documents")
+def documents_clear():
+    clear_all_documents()
+    return {"ok": True}
+
+
+# ========== Knowledge Graph ==========
+
+@app.get("/api/kg-config")
+def kg_config():
+    return {"configured": is_neo4j_configured()}
+
+
+@app.get("/api/kg")
+def kg_list():
+    return {"filenames": sorted(list_kg_filenames())}
+
+
+@app.get("/api/kg/{filename}")
+def kg_get(filename: str):
+    result = get_kg_for_file(filename)
+    if result is None:
+        raise HTTPException(404, "No graph found for this file")
+    return result
+
+
+@app.delete("/api/kg/{filename}")
+def kg_delete(filename: str):
+    delete_kg_for_file(filename)
+    return {"ok": True}
+
+
+@app.post("/api/kg/{filename}/build")
+def kg_build(filename: str):
+    """Runs the (blocking, potentially slow — many chunks, one LLM call
+    each) build in a background thread and streams progress over SSE."""
+    q: "queue.Queue" = queue.Queue()
+
+    def worker():
+        def progress_cb(done, total):
+            q.put({"type": "progress", "done": done, "total": total})
+
+        try:
+            stats = build_knowledge_graph_for_file(filename, progress_callback=progress_cb)
+            # html can be large and the frontend re-fetches it via GET
+            # /api/kg/{filename} when it actually opens the viewer.
+            stats_light = {k: v for k, v in stats.items() if k != "html"}
+            q.put({"type": "done", "stats": stats_light})
+        except Exception as e:
+            q.put({"type": "error", "message": str(e)})
+        finally:
+            q.put(None)
+
+    threading.Thread(target=worker, daemon=True).start()
+
+    def gen():
+        while True:
+            item = q.get()
+            if item is None:
+                break
+            yield f"data: {json.dumps(item)}\n\n"
+
+    return StreamingResponse(gen(), media_type="text/event-stream")
+
+
+# ========== Tasks ==========
+
+@app.get("/api/tasks")
+def tasks_list():
+    return list_tasks()
+
+
+class TaskIn(BaseModel):
+    name: str
+    summary: str
+    instructions: str
+    schema_def: dict
+
+
+@app.post("/api/tasks")
+def tasks_create(body: TaskIn):
+    save_task(body.name, body.summary, body.instructions, body.schema_def)
+    return {"ok": True}
+
+
+@app.put("/api/tasks/{original_name}")
+def tasks_update(original_name: str, body: TaskIn):
+    if get_task(original_name) is None:
+        raise HTTPException(404, "Task not found")
+    update_task(original_name, body.name, body.summary, body.instructions, body.schema_def)
+    return {"ok": True}
+
+
+@app.delete("/api/tasks/{name}")
+def tasks_delete(name: str):
+    delete_task(name)
+    return {"ok": True}
+
+
+class TaskDraftIn(BaseModel):
+    transcript: str
+    final_answer: str
+
+
+@app.post("/api/tasks/draft")
+def tasks_draft(body: TaskDraftIn):
+    instructions = distill_task_instructions(body.transcript)
+    summary = generate_task_summary(instructions)
+    schema_def = infer_schema_from_message(body.final_answer)
+    return {"instructions": instructions, "summary": summary, "schema_def": schema_def}
+
+
+@app.get("/api/health")
+def health():
+    return {"ok": True}
