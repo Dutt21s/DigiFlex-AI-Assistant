@@ -8,6 +8,10 @@ import type {
   SavedTask,
   Skill,
   ThreadSummary,
+  ToolDecision,
+  ToolDecisionRecord,
+  ToolInfo,
+  ToolPolicy,
 } from "./types";
 
 async function req<T>(path: string, init?: RequestInit): Promise<T> {
@@ -54,11 +58,9 @@ async function* streamSSE<T>(path: string, body: unknown): AsyncGenerator<T> {
 export const streamChat = (threadId: string, message: string) =>
   streamSSE<ChatEvent>("/api/chat/stream", { thread_id: threadId, message });
 
-export const streamApprove = (
-  threadId: string,
-  action: "approve" | "edit" | "skip",
-  args?: Record<string, any>,
-) => streamSSE<ChatEvent>("/api/chat/approve", { thread_id: threadId, action, args });
+// One decision per pending tool call, keyed by tool_call_id.
+export const streamApprove = (threadId: string, decisions: Record<string, ToolDecision>) =>
+  streamSSE<ChatEvent>("/api/chat/approve", { thread_id: threadId, decisions });
 
 export const streamKgBuild = (filename: string) =>
   streamSSE<KgBuildEvent>(`/api/kg/${encodeURIComponent(filename)}/build`, {});
@@ -184,3 +186,16 @@ export const testSkill = (id: string, message: string) =>
   streamSSE<ChatEvent>(`/api/skills/${encodeURIComponent(id)}/test`, { message });
 export const getSkillExecutions = (id: string, limit = 20) =>
   req<any[]>(`/api/skills/${encodeURIComponent(id)}/executions?limit=${limit}`);
+
+// ---- Tools & permissions ----
+export const getTools = () => req<ToolInfo[]>("/api/tools");
+export const setToolPolicy = (name: string, policy: ToolPolicy) =>
+  req<ToolInfo>(`/api/tools/${encodeURIComponent(name)}/policy`, {
+    method: "PUT",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ policy }),
+  });
+export const resetToolPolicy = (name: string) =>
+  req<ToolInfo>(`/api/tools/${encodeURIComponent(name)}/policy`, { method: "DELETE" });
+export const getToolDecisions = (limit = 20) =>
+  req<ToolDecisionRecord[]>(`/api/tools/decisions?limit=${limit}`);

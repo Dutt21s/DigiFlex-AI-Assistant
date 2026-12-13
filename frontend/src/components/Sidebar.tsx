@@ -7,6 +7,7 @@ import {
   Plus,
   Save,
   Search,
+  ShieldCheck,
   Sparkles,
   Trash2,
   X,
@@ -26,6 +27,7 @@ export function Sidebar({
   onOpenSpace,
   onOpenSearch,
   onOpenSkillLibrary,
+  onOpenTools,
   canSaveTask,
 }: {
   open: boolean;
@@ -40,6 +42,7 @@ export function Sidebar({
   onOpenSpace: () => void;
   onOpenSearch: () => void;
   onOpenSkillLibrary: () => void;
+  onOpenTools: () => void;
   canSaveTask: boolean;
 }) {
   return (
@@ -70,6 +73,9 @@ export function Sidebar({
         </button>
         <button className="btn btn-ghost btn-left" onClick={onOpenSkillLibrary}>
           <Sparkles size={16} /> Skill Library
+        </button>
+        <button className="btn btn-ghost btn-left" onClick={onOpenTools}>
+          <ShieldCheck size={16} /> Tools &amp; permissions
         </button>
       </nav>
 

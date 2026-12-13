@@ -1,5 +1,4 @@
 from langgraph.graph import StateGraph, START, END
-from langgraph.prebuilt import ToolNode
 from langgraph.types import interrupt, Command
 from typing import TypedDict, Annotated, Optional, Literal
 from langchain_core.messages import BaseMessage, HumanMessage, AIMessage, SystemMessage, ToolMessage, trim_messages
@@ -13,14 +12,68 @@ from shared_backend import llm, title_llm, search_tool, retrieve_documents
 from file_gen_backend import generate_file
 from tasks_backend import run_task, tasks_summary_for_prompt
 import skills_backend
+import tool_policy_backend
 
 tools = [search_tool, retrieve_documents, run_task, generate_file]
-llm_with_tools = llm.bind_tools(tools)
+tools_by_name = {t.name: t for t in tools}
+
+# How each tool is described to the model. Only tools whose policy isn't
+# `never` are bound AND described, so a disabled tool is invisible to the
+# model (DFX-45).
+TOOL_PROMPTS = {
+    "web_search": (
+        "web_search — for current events, facts, or anything you're not "
+        "confident about from your own knowledge."
+    ),
+    "retrieve_documents": (
+        "retrieve_documents — for anything that could be found in files "
+        "the user has uploaded (PDFs, Word docs, spreadsheets, slides, "
+        "images)."
+    ),
+    "run_task": (
+        "run_task — run a saved, reusable task template by name. Use "
+        "this when the user's request matches one of the saved tasks "
+        "below, or when their message contains an explicit #task-name "
+        "reference (treat that as a direct instruction to run that exact "
+        "task, calling run_task with that name)."
+    ),
+    "generate_file": (
+        "generate_file — create a downloadable file (PDF, DOCX, XLSX, "
+        "PPTX, HTML, CSV, TXT, or ZIP) whenever the user asks to create, "
+        "export, save, or download any document. Always call this tool "
+        "when the user wants a file — never say you can't create files. "
+        "The tool returns a markdown download link; include it verbatim "
+        "in your reply so the user can click it."
+    ),
+}
 
 
-def build_system_prompt() -> SystemMessage:
+def active_tools() -> list:
+    """Tools the model may see this turn: everything not set to `never`."""
+    return tool_policy_backend.allowed_tools(tools)
+
+
+def build_system_prompt(enabled_tools=None) -> SystemMessage:
     today = datetime.now().strftime("%A, %B %d, %Y")
-    tasks_list = tasks_summary_for_prompt()
+    enabled = enabled_tools if enabled_tools is not None else active_tools()
+    names = [t.name for t in enabled]
+    disabled = [t.name for t in tools if t.name not in names]
+
+    if names:
+        lines = "\n".join(f"{i}. {TOOL_PROMPTS[n]}" for i, n in enumerate(names, 1))
+        tools_section = f"You have {len(names)} tool(s) available:\n{lines}\n\n"
+    else:
+        tools_section = "You have no tools available this turn; answer from your own knowledge.\n\n"
+    if disabled:
+        tools_section += (
+            "The user has turned off these capabilities in their tool "
+            f"settings: {', '.join(disabled)}. If a request needs one of "
+            "them, say it's disabled and that it can be re-enabled under "
+            "Tools & permissions.\n\n"
+        )
+    if "run_task" in names:
+        tools_section += f"Saved tasks currently available:\n{tasks_summary_for_prompt()}\n\n"
+
     return SystemMessage(content=(
         f"You are a helpful assistant. Today's date is {today}. "
         "Your training data has a knowledge cutoff in the past, so for "
@@ -28,24 +81,7 @@ def build_system_prompt() -> SystemMessage:
         "'latest' anything — trust this date over any year you might "
         "otherwise assume, and build search queries using the actual "
         "current year above, never an older one from training.\n\n"
-        "You have four tools available:\n"
-        "1. web_search — for current events, facts, or anything you're not "
-        "confident about from your own knowledge.\n"
-        "2. retrieve_documents — for anything that could be found in files "
-        "the user has uploaded (PDFs, Word docs, spreadsheets, slides, "
-        "images).\n"
-        "3. run_task — run a saved, reusable task template by name. Use "
-        "this when the user's request matches one of the saved tasks "
-        "below, or when their message contains an explicit #task-name "
-        "reference (treat that as a direct instruction to run that exact "
-        "task, calling run_task with that name).\n"
-        "4. generate_file — create a downloadable file (PDF, DOCX, XLSX, "
-        "PPTX, HTML, CSV, TXT, or ZIP) whenever the user asks to create, "
-        "export, save, or download any document. Always call this tool "
-        "when the user wants a file — never say you can't create files. "
-        "The tool returns a markdown download link; include it verbatim "
-        "in your reply so the user can click it.\n\n"
-        f"Saved tasks currently available:\n{tasks_list}\n\n"
+        + tools_section +
         "CITATIONS — web_search and retrieve_documents each give you a "
         "ready-made citation tag alongside every piece of content they "
         "return. Your only job is to copy that exact tag, unchanged, "
@@ -128,69 +164,185 @@ def skill_execution_node(state: ChatState, config):
 
 def chat_node(state: ChatState):
     trimmed_messages = trimmer.invoke(state['messages'])
-    response = llm_with_tools.invoke([build_system_prompt()] + trimmed_messages)
+    enabled = active_tools()
+    model = llm.bind_tools(enabled) if enabled else llm
+    response = model.invoke([build_system_prompt(enabled)] + trimmed_messages)
     return {"messages": [response]}
 
 
 def route_after_chat(state: ChatState):
+    # Every tool-calling message goes through human_review. It interrupts
+    # only when at least one call's policy is `ask`; auto-approved calls
+    # pass straight through to `tools` without a pause (DFX-9 / DFX-45).
     last_message = state["messages"][-1]
     if getattr(last_message, "tool_calls", None):
-        return "tools"
+        return "human_review"
     return END
 
 
-def human_review_node(state: ChatState) -> Command[Literal["tools", "chat_node"]]:
+SKIPPED_TEXT = (
+    "The user chose not to run this tool. Answer using your own "
+    "knowledge instead, and briefly mention you didn't run {tool} for "
+    "this answer."
+)
+BLOCKED_TEXT = (
+    "The {tool} tool is disabled in the user's tool settings, so it was "
+    "not run. Answer without it, and tell the user they can enable it "
+    "under Tools & permissions if they want this."
+)
+
+
+def _skip_message(tool_call: dict, text: str, reason: str) -> ToolMessage:
+    return ToolMessage(
+        content=text.format(tool=tool_call["name"]),
+        tool_call_id=tool_call["id"],
+        name=tool_call["name"],
+        additional_kwargs={"skipped": True, "skip_reason": reason},
+    )
+
+
+def _normalize_decisions(resume_value, ask_calls: list[dict]) -> dict[str, dict]:
+    """Accepts either the per-call shape
+        {"decisions": {tool_call_id: {"action", "args"?, "always"?}}}
+    or the legacy single shape {"action", "args"?, "always"?}, which is
+    applied to every pending call (args only when there's exactly one)."""
+    resume_value = resume_value or {}
+    if isinstance(resume_value.get("decisions"), dict):
+        return resume_value["decisions"]
+    action = resume_value.get("action", "skip")
+    out = {}
+    for tc in ask_calls:
+        d = {"action": action, "always": bool(resume_value.get("always"))}
+        if action == "edit" and len(ask_calls) == 1:
+            d["args"] = resume_value.get("args", tc["args"])
+        out[tc["id"]] = d
+    return out
+
+
+def human_review_node(state: ChatState, config) -> Command[Literal["tools", "chat_node"]]:
     last_message = state["messages"][-1]
-    tool_call = last_message.tool_calls[0]
+    thread_id = config.get("configurable", {}).get("thread_id", "")
+    policies = tool_policy_backend.get_policies()
 
-    decision = interrupt({
-        "tool_name": tool_call["name"],
-        "tool_args": tool_call["args"],
-        "tool_call_id": tool_call["id"],
-    })
+    auto_calls, ask_calls, blocked_calls = [], [], []
+    for tc in last_message.tool_calls:
+        policy = policies.get(tc["name"], tool_policy_backend.default_policy(tc["name"]))
+        if tc["name"] not in tools_by_name or policy == "never":
+            blocked_calls.append(tc)
+        elif policy == "ask":
+            ask_calls.append(tc)
+        else:
+            auto_calls.append(tc)
 
-    action = decision.get("action")
+    # interrupt() re-runs this node from the top on resume, so nothing with
+    # side effects (decision logging, policy writes) happens before it.
+    decisions: dict[str, dict] = {}
+    if ask_calls:
+        pending = [
+            {
+                "tool_call_id": tc["id"],
+                "tool_name": tc["name"],
+                "tool_args": tc["args"],
+                "risk": tool_policy_backend.risk_of(tc["name"]),
+            }
+            for tc in ask_calls
+        ]
+        resume_value = interrupt({
+            "tool_calls": pending,
+            # Kept for older clients that only read a single call.
+            "tool_name": pending[0]["tool_name"],
+            "tool_args": pending[0]["tool_args"],
+        })
+        decisions = _normalize_decisions(resume_value, ask_calls)
 
-    if action == "approve":
-        return Command(goto="tools")
+    record = tool_policy_backend.record_decision
+    new_messages: list = []
+    edited_args: dict[str, dict] = {}
+    run_count = 0
 
-    if action == "edit":
-        updated_args = decision.get("args", tool_call["args"])
-        updated_message = {
-            "role": "ai",
-            "content": last_message.content,
-            "tool_calls": [
-                {"id": tool_call["id"], "name": tool_call["name"], "args": updated_args}
-            ],
-            "id": last_message.id,
-        }
-        return Command(goto="tools", update={"messages": [updated_message]})
+    for tc in blocked_calls:
+        record(tc["name"], "blocked", policies.get(tc["name"], "never"),
+               thread_id=thread_id, tool_call_id=tc["id"], args=tc["args"])
+        new_messages.append(_skip_message(tc, BLOCKED_TEXT, "blocked"))
 
-    tool_message = {
-        "role": "tool",
-        "content": (
-            "The user chose not to run this tool. Answer using your own "
-            "knowledge instead, and briefly mention you didn't search or "
-            "retrieve additional information for this answer."
-        ),
-        "tool_call_id": tool_call["id"],
-    }
-    return Command(goto="chat_node", update={"messages": [tool_message]})
+    for tc in auto_calls:
+        record(tc["name"], "auto", "auto", thread_id=thread_id, tool_call_id=tc["id"], args=tc["args"])
+        run_count += 1
+
+    for tc in ask_calls:
+        d = decisions.get(tc["id"]) or {"action": "skip"}
+        action = d.get("action", "skip")
+        if action in ("approve", "edit"):
+            args = d.get("args", tc["args"]) if action == "edit" else tc["args"]
+            if action == "edit":
+                edited_args[tc["id"]] = args
+            if d.get("always"):
+                tool_policy_backend.set_policy(tc["name"], "auto")
+            label = "approve_always" if d.get("always") else action
+            record(tc["name"], label, "ask", thread_id=thread_id, tool_call_id=tc["id"], args=args)
+            run_count += 1
+        else:
+            record(tc["name"], "skip", "ask", thread_id=thread_id, tool_call_id=tc["id"], args=tc["args"])
+            new_messages.append(_skip_message(tc, SKIPPED_TEXT, "user"))
+
+    if edited_args:
+        # Same message id → add_messages replaces the original AIMessage, so
+        # the model's history shows the args that actually ran.
+        updated_calls = [
+            {**tc, "args": edited_args.get(tc["id"], tc["args"])} for tc in last_message.tool_calls
+        ]
+        new_messages.insert(0, last_message.model_copy(update={"tool_calls": updated_calls}))
+
+    return Command(goto="tools" if run_count else "chat_node", update={"messages": new_messages})
+
+
+def _last_ai_index(messages) -> int:
+    return next(i for i in range(len(messages) - 1, -1, -1) if isinstance(messages[i], AIMessage))
+
+
+def tools_node(state: ChatState, config):
+    """Runs every tool call on the latest AIMessage that doesn't already have
+    a ToolMessage (i.e. wasn't skipped or blocked in human_review). Errors
+    become error ToolMessages so every tool_call_id always gets an answer."""
+    messages = state["messages"]
+    ai_idx = _last_ai_index(messages)
+    answered = {m.tool_call_id for m in messages[ai_idx + 1:] if isinstance(m, ToolMessage)}
+
+    results = []
+    for tc in messages[ai_idx].tool_calls:
+        if tc["id"] in answered:
+            continue
+        tool = tools_by_name[tc["name"]]
+        try:
+            results.append(tool.invoke({**tc, "type": "tool_call"}, config))
+        except Exception as e:
+            results.append(ToolMessage(
+                content=f"Error running {tc['name']}: {e}",
+                tool_call_id=tc["id"],
+                name=tc["name"],
+                status="error",
+            ))
+    return {"messages": results}
+
+
+def _trailing_tool_messages(messages) -> list[ToolMessage]:
+    return [m for m in messages[_last_ai_index(messages) + 1:] if isinstance(m, ToolMessage)]
 
 
 def route_after_tools(state: ChatState):
-    last_message = state["messages"][-1]
-    if isinstance(last_message, ToolMessage) and last_message.name == "run_task":
+    # A run_task result is already the final answer — pass it through
+    # verbatim, but only when run_task is the only thing that ran this turn.
+    trailing = _trailing_tool_messages(state["messages"])
+    if trailing and all(m.name == "run_task" and not m.additional_kwargs.get("skipped") for m in trailing):
         return "task_passthrough"
     return "chat_node"
 
 
 def task_passthrough_node(state: ChatState):
-    last_message = state["messages"][-1]
-    return {"messages": [AIMessage(content=last_message.content)]}
+    trailing = _trailing_tool_messages(state["messages"])
+    return {"messages": [AIMessage(content="\n\n".join(str(m.content) for m in trailing))]}
 
 
-tool_node = ToolNode(tools)
 
 conn = sqlite3.connect("chatbot.db", check_same_thread=False)
 checkpointer = SqliteSaver(conn)
@@ -200,7 +352,7 @@ graph.add_node("skill_router", skill_router_node)
 graph.add_node("skill_execution", skill_execution_node)
 graph.add_node("chat_node", chat_node)
 graph.add_node("human_review", human_review_node)
-graph.add_node("tools", tool_node)
+graph.add_node("tools", tools_node)
 graph.add_node("task_passthrough", task_passthrough_node)
 
 # Every turn enters through the Skill Router first. A confident match

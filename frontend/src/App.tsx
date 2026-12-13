@@ -10,9 +10,10 @@ import { UploadPopover } from "./components/UploadPopover";
 import { SaveTaskDialog, TaskLibraryDialog } from "./components/TaskDialogs";
 import { SpaceDialog } from "./components/SpaceDialog";
 import { KgViewerModal } from "./components/KgViewerModal";
+import { ToolsDialog } from "./components/ToolsDialog";
 import SkillsWorkspace from "./components/skills/SkillsWorkspace";
 import { AgentPanel, EMPTY_ACTIVITY } from "./components/AgentPanel";
-import type { DocumentItem, Message, PendingApproval, SavedTask, ThreadActivity, ThreadSummary } from "./types";
+import type { DocumentItem, Message, PendingApproval, SavedTask, ThreadActivity, ThreadSummary, ToolDecision } from "./types";
 import * as Dialog from "@radix-ui/react-dialog";
 import { ArrowUp, Menu, PanelRight, Sparkles } from "lucide-react";
 
@@ -66,6 +67,7 @@ function AppInner() {
   const [taskLibraryOpen, setTaskLibraryOpen] = useState(false);
   const [taskDraft, setTaskDraft] = useState<any | null>(null);
   const [spaceOpen, setSpaceOpen] = useState(false);
+  const [toolsOpen, setToolsOpen] = useState(false);
   const [searchOpen, setSearchOpen] = useState(false);
   const [skillView, setSkillView] = useState<string | null>(null);
 
@@ -135,7 +137,7 @@ function AppInner() {
           if (openThreadRef.current === threadId)
             setLiveSkills((names) => names.includes(evt.skill_name) ? names : [...names, evt.skill_name]);
         } else if (evt.type === "interrupt") {
-          setPendingApproval({ tool_name: evt.tool_name, tool_args: evt.tool_args });
+          setPendingApproval({ tool_calls: evt.tool_calls });
           refreshActivity(threadId);
           setStatus(null);
         } else if (evt.type === "done") {
@@ -168,10 +170,10 @@ function AppInner() {
     await runStream(api.streamChat(threadId, text), threadId);
   }
 
-  async function decideApproval(action: "approve" | "edit" | "skip", args?: Record<string, any>) {
+  async function decideApproval(decisions: Record<string, ToolDecision>) {
     if (!activeThreadId) return;
     setPendingApproval(null);
-    await runStream(api.streamApprove(activeThreadId, action, args), activeThreadId);
+    await runStream(api.streamApprove(activeThreadId, decisions), activeThreadId);
   }
 
   async function switchThread(id: string) {
@@ -183,9 +185,14 @@ function AppInner() {
     setPendingApproval(null);
     setStreamingText("");
     setStatus(null);
-    const msgs = await api.getThreadMessages(id);
+    const [msgs, approval] = await Promise.all([
+      api.getThreadMessages(id),
+      api.getThreadApproval(id).catch(() => null),
+    ]);
     if (openThreadRef.current !== id) return;
     setMessages(msgs);
+    // A chat left paused on a tool approval shows its card again.
+    setPendingApproval(approval && approval.tool_calls?.length ? approval : null);
     refreshActivity(id);
   }
 
@@ -346,8 +353,10 @@ function AppInner() {
           onOpenTaskLibrary={() => setTaskLibraryOpen(true)}
           onOpenSearch={() => setSearchOpen(true)}
           onOpenSkillLibrary={() => setSkillView("skills")}
+          onOpenTools={() => setToolsOpen(true)}
           onUploadFiles={(files) => uploadFiles(files)}
         />
+        {toolsOpen && <ToolsDialog onClose={() => setToolsOpen(false)} />}
         {taskLibraryOpen && <TaskLibraryDialog tasks={tasks} onClose={() => setTaskLibraryOpen(false)} onEdit={editTask} onChanged={refreshTasks} />}
         {taskDraft && <SaveTaskDialog draft={taskDraft} onClose={() => setTaskDraft(null)} onSaved={() => { setTaskDraft(null); refreshTasks(); }} />}
         {spaceOpen && (
@@ -390,6 +399,7 @@ function AppInner() {
       onOpenSpace={() => { closeSidebarOnMobile(); setSpaceOpen(true); }}
       onOpenSearch={() => setSearchOpen(true)}
       onOpenSkillLibrary={() => setSkillView("skills")}
+      onOpenTools={() => { closeSidebarOnMobile(); setToolsOpen(true); }}
       canSaveTask={canSaveTask}
     />
   );
@@ -569,6 +579,7 @@ function AppInner() {
         />
       )}
       {kgViewerFile && <KgViewerModal filename={kgViewerFile} onClose={() => setKgViewerFile(null)} />}
+      {toolsOpen && <ToolsDialog onClose={() => setToolsOpen(false)} />}
     </div>
   );
 }

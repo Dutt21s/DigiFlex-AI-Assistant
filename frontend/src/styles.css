@@ -546,7 +546,70 @@ input[type="text"], input:not([type]), textarea, select, .composer-input input {
 .approval-field { display: flex; flex-direction: column; gap: 3px; font-size: 12px; color: var(--muted); }
 .approval-field input { width: 100%; }
 
-.approval-actions { display: flex; gap: 8px; }
+.approval-field textarea { width: 100%; resize: vertical; font: inherit; }
+.approval-actions { display: flex; gap: 8px; flex-wrap: wrap; }
+.approval-head { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
+.approval-note { margin: 8px 0 0; font-size: 12px; color: var(--muted); }
+.approval-call { border-top: 1px solid var(--border); padding: 10px 0; }
+.approval-call-head { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; margin-bottom: 8px; }
+.approval-call-head .segmented { margin-left: auto; }
+
+/* Risk badge + segmented control (approval card, Tools & permissions) */
+.risk-badge {
+  font-size: 11px;
+  padding: 2px 7px;
+  border-radius: 999px;
+  border: 1px solid var(--border);
+  color: var(--muted);
+  white-space: nowrap;
+}
+.risk-badge.risk-write { color: #8a5a00; border-color: #e8cf9b; background: #fbf3e2; }
+.risk-badge.risk-destructive { color: #a12a2a; border-color: #ecb7b7; background: #fbeaea; }
+
+.segmented { display: inline-flex; border: 1px solid var(--border); border-radius: 8px; overflow: hidden; }
+.segmented button {
+  border: 0;
+  background: transparent;
+  padding: 5px 10px;
+  font: inherit;
+  font-size: 12.5px;
+  cursor: pointer;
+  color: inherit;
+}
+.segmented button + button { border-left: 1px solid var(--border); }
+.segmented button.active { background: var(--accent); color: #fff; }
+.segmented button:disabled { opacity: 0.6; cursor: wait; }
+
+/* ---------- Tools & permissions ---------- */
+.tools-intro { margin: 0 0 12px; font-size: 13.5px; }
+.tools-error { color: #a12a2a; font-size: 13px; }
+.tools-muted { color: var(--muted); font-size: 12.5px; }
+.tools-list, .tools-decisions { list-style: none; margin: 0; padding: 0; }
+.tools-row {
+  display: flex;
+  align-items: center;
+  gap: 16px;
+  padding: 12px 0;
+  border-top: 1px solid var(--border);
+}
+.tools-info { flex: 1; min-width: 0; display: flex; flex-direction: column; gap: 3px; }
+.tools-name { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; font-weight: 600; font-size: 14px; }
+.tools-name code { font-weight: 400; font-size: 12px; color: var(--muted); }
+.tools-desc { font-size: 13px; }
+.tools-subhead { font-size: 14px; margin: 18px 0 6px; }
+.tools-decisions li { font-size: 13px; padding: 4px 0; }
+.link-button {
+  border: 0;
+  background: none;
+  padding: 0;
+  color: var(--accent);
+  font: inherit;
+  cursor: pointer;
+  text-decoration: underline;
+}
+@media (max-width: 720px) {
+  .tools-row { flex-direction: column; align-items: flex-start; }
+}
 
 /* ---------- Composer ---------- */
 

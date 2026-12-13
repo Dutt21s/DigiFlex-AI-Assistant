@@ -10,9 +10,47 @@ export interface ThreadSummary {
   title: string;
 }
 
-export interface PendingApproval {
+export type ToolRisk = "read" | "write" | "destructive";
+export type ToolPolicy = "auto" | "ask" | "never";
+
+export interface PendingToolCall {
+  tool_call_id: string;
   tool_name: string;
   tool_args: Record<string, any>;
+  risk: ToolRisk;
+}
+
+export interface PendingApproval {
+  tool_calls: PendingToolCall[];
+}
+
+export type ToolDecisionAction = "approve" | "edit" | "skip";
+
+export interface ToolDecision {
+  action: ToolDecisionAction;
+  args?: Record<string, any>;
+  always?: boolean; // "Always allow for this tool"
+}
+
+export interface ToolInfo {
+  name: string;
+  label: string;
+  description: string;
+  risk: ToolRisk;
+  policy: ToolPolicy;
+  default_policy: ToolPolicy;
+  is_default: boolean;
+}
+
+export interface ToolDecisionRecord {
+  id: number;
+  thread_id: string;
+  tool_name: string;
+  tool_call_id: string;
+  decision: "auto" | "approve" | "approve_always" | "edit" | "skip" | "blocked";
+  policy: ToolPolicy;
+  args: Record<string, any>;
+  created_at: string;
 }
 
 export interface DocumentItem {
@@ -92,7 +130,7 @@ export type ChatEvent =
   | { type: "status"; text: string }
   | { type: "tool_call"; tool_name: string; tool_args?: Record<string, any> }
   | { type: "skill_selected"; skill_id: string; skill_name: string; confidence: number | null; trigger: string | null }
-  | { type: "interrupt"; tool_name: string; tool_args: Record<string, any> }
+  | { type: "interrupt"; tool_calls: PendingToolCall[]; tool_name: string; tool_args: Record<string, any> }
   | { type: "done"; full_text: string; title: string | null }
   | { type: "error"; message: string };
 
