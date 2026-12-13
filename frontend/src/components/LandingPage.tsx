@@ -15,6 +15,7 @@ import {
   ChevronDown,
   ChevronRight,
   Sparkles,
+  ShieldCheck,
   User,
   Paperclip,
   X,
@@ -58,6 +59,7 @@ interface LandingPageProps {
   onOpenTaskLibrary: () => void;
   onOpenSearch: () => void;
   onOpenSkillLibrary: () => void;
+  onOpenTools: () => void;
   onUploadFiles: (files: FileList) => void;
 }
 
@@ -95,6 +97,7 @@ export function LandingPage({
   onOpenTaskLibrary,
   onOpenSearch,
   onOpenSkillLibrary,
+  onOpenTools,
   onUploadFiles,
 }: LandingPageProps) {
   const [text, setText] = useState("");
@@ -164,6 +167,10 @@ export function LandingPage({
             <button className="lp-nav-item" onClick={onOpenSkillLibrary}>
               <div className="lp-nav-icon"><Sparkles size={13} /></div>
               <span>Skill Library</span>
+            </button>
+            <button className="lp-nav-item" onClick={onOpenTools}>
+              <div className="lp-nav-icon"><ShieldCheck size={13} /></div>
+              <span>Tools &amp; permissions</span>
             </button>
           </nav>
 

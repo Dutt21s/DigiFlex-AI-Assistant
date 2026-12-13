@@ -37,6 +37,7 @@ from pydantic import BaseModel, Field, ValidationError
 from langchain_core.messages import AIMessage, HumanMessage, SystemMessage, ToolMessage
 
 from shared_backend import llm, embeddings, search_tool, retrieve_documents, analyze_data
+import tool_policy_backend
 
 SKILLS_DB_PATH = "chatbot.db"
 SKILLS_ROOT = "skills"
@@ -603,7 +604,11 @@ def execute_skill(skill_id: str, user_input: str, thread_id: str = "") -> dict:
         meta, body = split_frontmatter(version_row[0])
         tool_names = meta.get("tools", [])
         knowledge_sources = meta.get("knowledge_sources", [])
-        bound_tools = [AVAILABLE_TOOLS[t] for t in tool_names if t in AVAILABLE_TOOLS]
+        # Tools the user set to `never` (Tools & permissions) are withheld
+        # from skills too, even if the skill was granted them.
+        bound_tools = tool_policy_backend.allowed_tools(
+            [AVAILABLE_TOOLS[t] for t in tool_names if t in AVAILABLE_TOOLS]
+        )
         tool_map = {t.name: t for t in bound_tools}
 
         system_text = body

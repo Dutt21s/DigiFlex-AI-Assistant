@@ -50,6 +50,7 @@ from kg_backend import (
     list_kg_filenames,
 )
 import skills_backend
+import tool_policy_backend
 from file_gen_backend import GENERATED_DIR
 
 app = FastAPI(title="DigiFlex-AI Assistant API")
@@ -78,6 +79,27 @@ def _split_on_tag(buffer: str, tag: str):
 
 def _sse(event_type: str, **data: Any) -> str:
     return f"data: {json.dumps({'type': event_type, **data})}\n\n"
+
+
+def _pending_approval(thread_id: str) -> Optional[dict]:
+    """The interrupt payload human_review_node is paused on, if any:
+    {tool_calls: [{tool_call_id, tool_name, tool_args, risk}], tool_name, tool_args}."""
+    state = chatbot.get_state({"configurable": {"thread_id": thread_id}})
+    for task in state.tasks or []:
+        if task.interrupts:
+            payload = task.interrupts[0].value or {}
+            calls = payload.get("tool_calls") or [{
+                "tool_call_id": "",
+                "tool_name": payload.get("tool_name"),
+                "tool_args": payload.get("tool_args", {}),
+                "risk": tool_policy_backend.risk_of(payload.get("tool_name") or ""),
+            }]
+            return {
+                "tool_calls": calls,
+                "tool_name": calls[0]["tool_name"],
+                "tool_args": calls[0]["tool_args"],
+            }
+    return None
 
 
 def _stream_graph_events(graph_input, thread_id: str):
@@ -150,14 +172,9 @@ def _stream_graph_events(graph_input, thread_id: str):
                         continue
                     break
 
-        state = chatbot.get_state(config)
-        if state.next and state.tasks and state.tasks[0].interrupts:
-            payload = state.tasks[0].interrupts[0].value
-            yield _sse(
-                "interrupt",
-                tool_name=payload.get("tool_name"),
-                tool_args=payload.get("tool_args", {}),
-            )
+        pending = _pending_approval(thread_id)
+        if pending:
+            yield _sse("interrupt", **pending)
             return
 
         if not got_text or not accumulated.strip():
@@ -187,20 +204,41 @@ def chat_stream(body: ChatMessageIn):
     )
 
 
-class ApproveIn(BaseModel):
-    thread_id: str
+class ToolDecisionIn(BaseModel):
     action: str  # "approve" | "edit" | "skip"
     args: Optional[dict] = None
+    always: bool = False  # "Always allow for this tool" → policy becomes auto
+
+
+class ApproveIn(BaseModel):
+    thread_id: str
+    # Per-call decisions keyed by tool_call_id (preferred) …
+    decisions: Optional[dict[str, ToolDecisionIn]] = None
+    # … or one decision applied to every pending call (legacy single-call shape).
+    action: Optional[str] = None
+    args: Optional[dict] = None
+    always: bool = False
+
+
+def _clean_decision(action: Optional[str], args: Optional[dict], always: bool) -> dict:
+    if action in ("approve", "edit"):
+        d = {"action": action, "always": always}
+        if action == "edit":
+            d["args"] = args or {}
+        return d
+    return {"action": "skip"}
 
 
 @app.post("/api/chat/approve")
 def chat_approve(body: ApproveIn):
-    if body.action == "approve":
-        decision = {"action": "approve"}
-    elif body.action == "edit":
-        decision = {"action": "edit", "args": body.args or {}}
+    if _pending_approval(body.thread_id) is None:
+        raise HTTPException(409, "This conversation has no tool call waiting for approval.")
+    if body.decisions is not None:
+        decision = {"decisions": {
+            call_id: _clean_decision(d.action, d.args, d.always) for call_id, d in body.decisions.items()
+        }}
     else:
-        decision = {"action": "skip"}
+        decision = _clean_decision(body.action, body.args, body.always)
     return StreamingResponse(
         _stream_graph_events(Command(resume=decision), body.thread_id),
         media_type="text/event-stream",
@@ -237,6 +275,12 @@ def threads_messages(thread_id: str):
             if content:
                 result.append({"role": "assistant", "content": content})
     return result
+
+
+@app.get("/api/threads/{thread_id}/approval")
+def threads_approval(thread_id: str):
+    """Pending tool approval for a thread (so reopening a paused chat shows the card)."""
+    return _pending_approval(thread_id)
 
 
 @app.post("/api/threads/{thread_id}/finalize-title")
@@ -289,9 +333,22 @@ def threads_activity(thread_id: str):
                     output_files.append({"filename": fname, "url": url})
         elif isinstance(m, ToolMessage):
             name = getattr(m, "name", "") or ""
+            skipped = bool((m.additional_kwargs or {}).get("skipped"))
             if name and name not in seen_tools:
                 seen_tools.add(name)
-                tools.append({"id": name, "name": name, "detail": "", "status": "used"})
+                tools.append({"id": name, "name": name, "detail": "", "status": "skipped" if skipped else "used"})
+            elif name and not skipped:
+                # Ran at least once in this thread → show it as used.
+                for t in tools:
+                    if t["id"] == name:
+                        t["status"] = "used"
+
+    pending = _pending_approval(thread_id)
+    for call in (pending or {}).get("tool_calls", []):
+        name = call.get("tool_name") or ""
+        if name and name not in seen_tools:
+            seen_tools.add(name)
+            tools.append({"id": name, "name": name, "detail": "", "status": "waiting"})
 
     return {
         "skills": skills,
@@ -307,6 +364,39 @@ def threads_note_file(thread_id: str, body: NoteFileIn):
     config = {"configurable": {"thread_id": thread_id}}
     chatbot.update_state(config, {"messages": [HumanMessage(content=note)]})
     return {"role": "user", "content": note}
+
+
+# ========== Tools & permissions (DFX-45) ==========
+
+@app.get("/api/tools")
+def tools_list():
+    return tool_policy_backend.list_tools()
+
+
+class ToolPolicyIn(BaseModel):
+    policy: str  # "auto" | "ask" | "never"
+
+
+@app.put("/api/tools/{tool_name}/policy")
+def tools_set_policy(tool_name: str, body: ToolPolicyIn):
+    try:
+        tool_policy_backend.set_policy(tool_name, body.policy)
+    except ValueError as e:
+        raise HTTPException(400, str(e))
+    return next(t for t in tool_policy_backend.list_tools() if t["name"] == tool_name)
+
+
+@app.delete("/api/tools/{tool_name}/policy")
+def tools_reset_policy(tool_name: str):
+    if tool_name not in tool_policy_backend.TOOL_CATALOG:
+        raise HTTPException(404, "Unknown tool")
+    tool_policy_backend.reset_policy(tool_name)
+    return next(t for t in tool_policy_backend.list_tools() if t["name"] == tool_name)
+
+
+@app.get("/api/tools/decisions")
+def tools_decisions(limit: int = 50, thread_id: Optional[str] = None):
+    return tool_policy_backend.list_decisions(limit=min(max(limit, 1), 500), thread_id=thread_id)
 
 
 # ========== Documents (Space) ==========
