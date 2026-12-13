@@ -4,7 +4,9 @@ import type {
   KgBuildEvent,
   KgInfo,
   Message,
+  PendingApproval,
   SavedTask,
+  Skill,
   ThreadSummary,
 } from "./types";
 
@@ -63,8 +65,16 @@ export const streamKgBuild = (filename: string) =>
 
 // ---- Threads ----
 export const getThreads = () => req<ThreadSummary[]>("/api/threads");
+export const searchThreads = (query: string, offset = 0, signal?: AbortSignal) =>
+  req<{ results: (ThreadSummary & { snippet: string; match_type: string })[]; hasMore: boolean }>(
+    `/api/threads/search?q=${encodeURIComponent(query)}&offset=${offset}`,
+    signal ? { signal } : undefined,
+  );
 export const deleteThread = (id: string) => req(`/api/threads/${id}`, { method: "DELETE" });
+export const getThreadApproval = (id: string) =>
+  req<PendingApproval | null>(`/api/threads/${id}/approval`);
 export const getThreadMessages = (id: string) => req<Message[]>(`/api/threads/${id}/messages`);
+export const getThreadActivity = (id: string) => req<import("./types").ThreadActivity>(`/api/threads/${id}/activity`);
 export const finalizeTitle = (id: string) =>
   req<{ title: string | null }>(`/api/threads/${id}/finalize-title`, { method: "POST" });
 export const noteFileInConversation = (id: string, filename: string) =>
@@ -127,3 +137,50 @@ export const draftTask = (transcript: string, finalAnswer: string) =>
     headers: { "Content-Type": "application/json" },
     body: JSON.stringify({ transcript, final_answer: finalAnswer }),
   });
+
+// ---- Agent Skills ----
+export const getSkills = (params?: { category?: string; status?: string; source?: string }) => {
+  const qs = new URLSearchParams();
+  if (params?.category) qs.set("category", params.category);
+  if (params?.status) qs.set("status", params.status);
+  if (params?.source) qs.set("source", params.source);
+  const q = qs.toString();
+  return req<Skill[]>(`/api/skills${q ? `?${q}` : ""}`);
+};
+export const getSkill = (id: string) => req<Skill>(`/api/skills/${encodeURIComponent(id)}`);
+export const createSkill = (body: {
+  name: string;
+  description: string;
+  category: string;
+  instructions: string;
+  tools?: string[];
+  knowledge_sources?: string[];
+  example_prompts?: string[];
+  input_requirements?: string;
+  output_format?: string;
+}) =>
+  req<Skill>("/api/skills", {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify(body),
+  });
+export const updateSkillContent = (id: string, content: string) =>
+  req<Skill>(`/api/skills/${encodeURIComponent(id)}`, {
+    method: "PUT",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ content }),
+  });
+export const publishSkill = (id: string) =>
+  req<Skill>(`/api/skills/${encodeURIComponent(id)}/publish`, { method: "POST" });
+export const disableSkill = (id: string) =>
+  req<Skill>(`/api/skills/${encodeURIComponent(id)}/disable`, { method: "POST" });
+export const enableSkill = (id: string) =>
+  req<Skill>(`/api/skills/${encodeURIComponent(id)}/enable`, { method: "POST" });
+export const rollbackSkill = (id: string, version: number) =>
+  req<Skill>(`/api/skills/${encodeURIComponent(id)}/rollback/${version}`, { method: "POST" });
+export const deleteSkill = (id: string) =>
+  req(`/api/skills/${encodeURIComponent(id)}`, { method: "DELETE" });
+export const testSkill = (id: string, message: string) =>
+  streamSSE<ChatEvent>(`/api/skills/${encodeURIComponent(id)}/test`, { message });
+export const getSkillExecutions = (id: string, limit = 20) =>
+  req<any[]>(`/api/skills/${encodeURIComponent(id)}/executions?limit=${limit}`);

@@ -1,6 +1,6 @@
 from langchain_core.tools import tool
 from langchain_core.documents import Document
-from langchain_groq import ChatGroq
+from langchain_openai import ChatOpenAI
 from ddgs import DDGS
 from langchain_community.document_loaders import PyPDFLoader, Docx2txtLoader
 from langchain_community.vectorstores import FAISS
@@ -17,17 +17,21 @@ import os
 
 load_dotenv()
 
-CHAT_MODEL = "openai/gpt-oss-20b"
+# Chat now runs on OpenAI's GPT-6 Luna (API id "gpt-6-luna") instead of the
+# Groq-hosted open-weight model — requires OPENAI_API_KEY in .env. KG_MODEL
+# is unrelated to chat: it's the Groq model kg_backend.py falls back to for
+# entity extraction when OPENAI_API_KEY isn't set, so it's left as-is.
+CHAT_MODEL = "gpt-6-luna"
 KG_MODEL = "qwen/qwen3.8-27b"
 
-llm = ChatGroq(
+llm = ChatOpenAI(
     model=CHAT_MODEL,
     streaming=True,
     max_tokens=4000,
-    reasoning_effort="low",
+    reasoning_effort="none",
 )
 
-title_llm = ChatGroq(
+title_llm = ChatOpenAI(
     model=CHAT_MODEL,
     max_tokens=100,
     reasoning_effort="low",
@@ -203,3 +207,81 @@ def web_search(query: str) -> str:
 # Kept as `search_tool` so tasks_backend.py and langgraph_backend.py don't
 # need to change their imports.
 search_tool = web_search
+
+
+# ========== Data Analysis tool (for the Data Analysis skill) ==========
+#
+# Deliberately a fixed allowlist of pandas operations, never arbitrary code
+# execution — "analyze_data" never evals or execs a string the LLM wrote.
+
+_DATA_ANALYSIS_EXTS = {".csv", ".xlsx", ".xls"}
+
+
+def _read_dataframe(filename: str) -> pd.DataFrame:
+    path = os.path.join(UPLOAD_DIR, filename)
+    if not os.path.exists(path):
+        raise FileNotFoundError(f"'{filename}' was not found in Space.")
+    ext = Path(filename).suffix.lower()
+    if ext == ".csv":
+        return pd.read_csv(path)
+    if ext in (".xlsx", ".xls"):
+        return pd.read_excel(path)
+    raise ValueError(f"'{filename}' isn't a CSV or Excel file (analyze_data only supports those).")
+
+
+@tool
+def analyze_data(filename: str, operation: str, column: str = "", group_by: str = "") -> str:
+    """Run a bounded, safe analysis on an uploaded CSV or Excel file from
+    Space — never arbitrary code, only a fixed set of operations. filename
+    must exactly match a file already uploaded to Space. operation must be
+    one of: 'summary' (shape, column names/types, first rows), 'describe'
+    (numeric summary statistics for all columns, or just `column` if given),
+    'value_counts' (requires `column` — counts of each distinct value),
+    'correlation' (numeric correlation matrix across all columns),
+    'groupby_mean' or 'groupby_sum' (requires `column` and `group_by` —
+    aggregates `column` grouped by `group_by`)."""
+    try:
+        df = _read_dataframe(filename)
+    except Exception as e:
+        return str(e)
+
+    try:
+        if operation == "summary":
+            buf = (
+                f"Shape: {df.shape[0]} rows x {df.shape[1]} columns\n\n"
+                f"Columns and types:\n{df.dtypes.to_string()}\n\n"
+                f"First rows:\n{df.head(5).to_string(index=False)}"
+            )
+            return buf
+
+        if operation == "describe":
+            target = df[[column]] if column and column in df.columns else df
+            return target.describe(include="all").to_string()
+
+        if operation == "value_counts":
+            if not column or column not in df.columns:
+                return f"'{column}' is not a column in this file. Columns: {', '.join(df.columns)}"
+            return df[column].value_counts().to_string()
+
+        if operation == "correlation":
+            numeric = df.select_dtypes(include="number")
+            if numeric.empty:
+                return "No numeric columns to correlate."
+            return numeric.corr().to_string()
+
+        if operation in ("groupby_mean", "groupby_sum"):
+            if not column or not group_by or column not in df.columns or group_by not in df.columns:
+                return (
+                    f"'{operation}' needs a valid `column` and `group_by`. "
+                    f"Columns available: {', '.join(df.columns)}"
+                )
+            grouped = df.groupby(group_by)[column]
+            result = grouped.mean() if operation == "groupby_mean" else grouped.sum()
+            return result.to_string()
+
+        return (
+            f"Unknown operation '{operation}'. Use one of: summary, describe, "
+            f"value_counts, correlation, groupby_mean, groupby_sum."
+        )
+    except Exception as e:
+        return f"Analysis failed: {e}"

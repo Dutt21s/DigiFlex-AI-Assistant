@@ -8,13 +8,26 @@ __pycache__/
 
 # Local data — don't want your chat history, uploaded files, or embeddings in git
 chatbot.db
+chatbot.db-shm
+chatbot.db-wal
+chatbot.db-x-checkpoints-*
 uploaded_docs/
 faiss_index/
+
+# Generated files (runtime output)
+generated_files/
+
+# Runtime skill data (platform skills in skills/platform/ are committed)
+skills/users/
+
+# Junk / accidental directories
+path/
 
 # Node / frontend
 frontend/node_modules/
 frontend/dist/
 frontend/.vite/
+frontend/tsconfig.tsbuildinfo
 
 # OS
 .DS_Store

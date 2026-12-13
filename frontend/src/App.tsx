@@ -1,28 +1,59 @@
 import { useEffect, useRef, useState } from "react";
+import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import * as api from "./api";
 import { Sidebar } from "./components/Sidebar";
-import { WelcomeScreen } from "./components/WelcomeScreen";
+import { LandingPage } from "./components/LandingPage";
+import { ChatSearchDialog } from "./components/ChatSearchDialog";
 import { AssistantMessage } from "./components/AssistantMessage";
 import { ApprovalCard } from "./components/ApprovalCard";
 import { UploadPopover } from "./components/UploadPopover";
 import { SaveTaskDialog, TaskLibraryDialog } from "./components/TaskDialogs";
+import { SpaceDialog } from "./components/SpaceDialog";
 import { KgViewerModal } from "./components/KgViewerModal";
-import type { DocumentItem, Message, PendingApproval, SavedTask, ThreadSummary } from "./types";
-import { Send } from "lucide-react";
+import SkillsWorkspace from "./components/skills/SkillsWorkspace";
+import { AgentPanel, EMPTY_ACTIVITY } from "./components/AgentPanel";
+import type { DocumentItem, Message, PendingApproval, SavedTask, ThreadActivity, ThreadSummary } from "./types";
+import * as Dialog from "@radix-ui/react-dialog";
+import { ArrowUp, Menu, PanelRight, Sparkles } from "lucide-react";
+
+const queryClient = new QueryClient();
 
 interface KgBuildingState {
   [filename: string]: { done: number; total: number } | undefined;
 }
 
-export default function App() {
+function AppInner() {
   const [threads, setThreads] = useState<ThreadSummary[]>([]);
-  const [activeThreadId, setActiveThreadId] = useState<string | null>(null);
+  const [activeThreadId, setActiveThreadIdState] = useState<string | null>(null);
+  const openThreadRef = useRef<string | null>(null);
+  const [activity, setActivity] = useState<ThreadActivity>(EMPTY_ACTIVITY);
+  const [liveSkills, setLiveSkills] = useState<string[]>([]);
+  const [activityOpen, setActivityOpen] = useState(false);
+  const [narrowActivity, setNarrowActivity] = useState(false);
   const [messages, setMessages] = useState<Message[]>([]);
   const [streamingText, setStreamingText] = useState("");
   const [status, setStatus] = useState<string | null>(null);
+  const [selectedSkill, setSelectedSkill] = useState<string | null>(null);
   const [pendingApproval, setPendingApproval] = useState<PendingApproval | null>(null);
   const [input, setInput] = useState("");
   const [busy, setBusy] = useState(false);
+  const [workspaceError, setWorkspaceError] = useState("");
+
+  function setActiveThreadId(id: string | null) {
+    if (openThreadRef.current !== id) { setActivity(EMPTY_ACTIVITY); setLiveSkills([]); }
+    openThreadRef.current = id;
+    setActiveThreadIdState(id);
+  }
+  function refreshActivity(id: string) {
+    api.getThreadActivity(id).then((next) => { if (openThreadRef.current === id) setActivity(next); }).catch(() => {});
+  }
+  useEffect(() => {
+    const media = window.matchMedia("(max-width: 1100px)");
+    const update = () => { setNarrowActivity(media.matches); setActivityOpen(false); };
+    update();
+    media.addEventListener("change", update);
+    return () => media.removeEventListener("change", update);
+  }, []);
 
   const [documents, setDocuments] = useState<DocumentItem[]>([]);
   const [tasks, setTasks] = useState<SavedTask[]>([]);
@@ -34,6 +65,32 @@ export default function App() {
 
   const [taskLibraryOpen, setTaskLibraryOpen] = useState(false);
   const [taskDraft, setTaskDraft] = useState<any | null>(null);
+  const [spaceOpen, setSpaceOpen] = useState(false);
+  const [searchOpen, setSearchOpen] = useState(false);
+  const [skillView, setSkillView] = useState<string | null>(null);
+
+  // ⌘K / Ctrl+K to open search
+  useEffect(() => {
+    const shortcut = (e: KeyboardEvent) => {
+      if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === "k") {
+        e.preventDefault();
+        setSearchOpen(true);
+      }
+    };
+    window.addEventListener("keydown", shortcut);
+    return () => window.removeEventListener("keydown", shortcut);
+  }, []);
+
+  const [sidebarOpen, setSidebarOpen] = useState(false);
+  const [mobileSidebar, setMobileSidebar] = useState(false);
+  useEffect(() => {
+    const media = window.matchMedia("(max-width: 720px)");
+    const update = () => { setMobileSidebar(media.matches); setSidebarOpen(false); };
+    update();
+    media.addEventListener("change", update);
+    return () => media.removeEventListener("change", update);
+  }, []);
+  const closeSidebarOnMobile = () => setSidebarOpen(false);
 
   const scrollRef = useRef<HTMLDivElement>(null);
 
@@ -61,10 +118,11 @@ export default function App() {
     return id;
   }
 
-  async function runStream(gen: AsyncGenerator<any>) {
+  async function runStream(gen: AsyncGenerator<any>, threadId: string) {
     setBusy(true);
     setStreamingText("");
     setStatus("Thinking...");
+    setSelectedSkill(null);
     try {
       for await (const evt of gen) {
         if (evt.type === "token") {
@@ -72,8 +130,13 @@ export default function App() {
           setStatus(null);
         } else if (evt.type === "status") {
           setStatus(evt.text);
+        } else if (evt.type === "skill_selected" && typeof evt.skill_name === "string") {
+          setSelectedSkill(evt.skill_name);
+          if (openThreadRef.current === threadId)
+            setLiveSkills((names) => names.includes(evt.skill_name) ? names : [...names, evt.skill_name]);
         } else if (evt.type === "interrupt") {
           setPendingApproval({ tool_name: evt.tool_name, tool_args: evt.tool_args });
+          refreshActivity(threadId);
           setStatus(null);
         } else if (evt.type === "done") {
           setMessages((m) => [...m, { role: "assistant", content: evt.full_text }]);
@@ -86,8 +149,14 @@ export default function App() {
           setStatus(null);
         }
       }
+    } catch (error) {
+      setMessages((m) => [...m, { role: "assistant", content: error instanceof Error ? error.message : "The request failed. Please try again." }]);
+      setStatus(null);
+      setStreamingText("");
     } finally {
       setBusy(false);
+      setSelectedSkill(null);
+      refreshActivity(threadId);
     }
   }
 
@@ -96,33 +165,35 @@ export default function App() {
     const threadId = ensureThreadId();
     setMessages((m) => [...m, { role: "user", content: text }]);
     setInput("");
-    await runStream(api.streamChat(threadId, text));
+    await runStream(api.streamChat(threadId, text), threadId);
   }
 
   async function decideApproval(action: "approve" | "edit" | "skip", args?: Record<string, any>) {
     if (!activeThreadId) return;
     setPendingApproval(null);
-    await runStream(api.streamApprove(activeThreadId, action, args));
+    await runStream(api.streamApprove(activeThreadId, action, args), activeThreadId);
   }
 
   async function switchThread(id: string) {
+    closeSidebarOnMobile();
     if (id === activeThreadId) return;
-    if (activeThreadId && messages.length > 0) {
-      api.finalizeTitle(activeThreadId).then(refreshThreads);
-    }
+    if (activeThreadId && messages.length > 0) api.finalizeTitle(activeThreadId).then(refreshThreads);
     setActiveThreadId(id);
+    setSelectedSkill(null);
     setPendingApproval(null);
     setStreamingText("");
     setStatus(null);
     const msgs = await api.getThreadMessages(id);
+    if (openThreadRef.current !== id) return;
     setMessages(msgs);
+    refreshActivity(id);
   }
 
   function newChat() {
-    if (activeThreadId && messages.length > 0) {
-      api.finalizeTitle(activeThreadId).then(refreshThreads);
-    }
+    closeSidebarOnMobile();
+    if (activeThreadId && messages.length > 0) api.finalizeTitle(activeThreadId).then(refreshThreads);
     setActiveThreadId(null);
+    setSelectedSkill(null);
     setMessages([]);
     setPendingApproval(null);
     setStreamingText("");
@@ -136,22 +207,23 @@ export default function App() {
   }
 
   // ---- Space / documents ----
-  async function uploadFiles(files: FileList, noteInChat: boolean) {
-    for (const file of Array.from(files)) {
-      await api.uploadDocument(file);
-      if (noteInChat) {
-        const threadId = ensureThreadId();
-        const note = await api.noteFileInConversation(threadId, file.name);
-        setMessages((m) => [...m, note]);
-      }
+  async function uploadFiles(files: FileList) {
+    setWorkspaceError("");
+    const fileArray = Array.from(files);
+    setInput((prev) => {
+      const tags = fileArray.map((f) => `[File: ${f.name}]`).join(" ");
+      return prev.trim() ? `${prev.trim()} ${tags}` : tags;
+    });
+    try {
+      for (const file of fileArray) await api.uploadDocument(file);
+      await refreshDocuments();
+    } catch (error) {
+      setWorkspaceError(error instanceof Error ? error.message : "The file could not be uploaded.");
     }
-    refreshDocuments();
   }
 
-  async function attachSpaceFile(filename: string) {
-    const threadId = ensureThreadId();
-    const note = await api.noteFileInConversation(threadId, filename);
-    setMessages((m) => [...m, note]);
+  function attachSpaceFile(filename: string) {
+    setInput((prev) => (prev.trim() ? `${prev.trim()} [File: ${filename}]` : `[File: ${filename}]`));
   }
 
   async function deleteDocument(filename: string) {
@@ -218,109 +290,293 @@ export default function App() {
 
   const canSaveTask = messages.some((m) => m.role === "assistant") && !pendingApproval;
 
+  const errorNotice = workspaceError ? (
+    <div className="workspace-error" role="alert">
+      {workspaceError}
+      <button onClick={() => setWorkspaceError("")} aria-label="Dismiss error">×</button>
+    </div>
+  ) : null;
+
+  const searchDialog = searchOpen ? (
+    <ChatSearchDialog
+      onClose={() => setSearchOpen(false)}
+      onSelect={(id) => {
+        setSearchOpen(false);
+        void switchThread(id).catch(() => setWorkspaceError("This conversation could not open. Please try again."));
+      }}
+    />
+  ) : null;
+
+  // Show skill library when navigated there
+  if (skillView !== null) {
+    const mode = skillView === "skills" ? "library"
+      : skillView === "skills/new" ? "builder"
+      : "details";
+    const skillId = mode === "details" ? skillView.replace("skills/", "") : undefined;
+    return (
+      <SkillsWorkspace
+        mode={mode}
+        skillId={skillId}
+        onNavigate={(path) => {
+          if (path === "chat") setSkillView(null);
+          else setSkillView(path);
+        }}
+      />
+    );
+  }
+
+  // Show landing page when no active chat
+  const isLanding = messages.length === 0 && !streamingText && !pendingApproval && !activeThreadId;
+
+  if (isLanding) {
+    return (
+      <>
+        {errorNotice}
+        {searchDialog}
+        <LandingPage
+          threads={threads}
+          documents={documents}
+          tasks={tasks}
+          onNewChat={(initialMessage?: string) => {
+            if (initialMessage) sendMessage(initialMessage);
+            else setActiveThreadId(crypto.randomUUID());
+          }}
+          onSelectThread={switchThread}
+          onOpenSpace={() => setSpaceOpen(true)}
+          onOpenTaskLibrary={() => setTaskLibraryOpen(true)}
+          onOpenSearch={() => setSearchOpen(true)}
+          onOpenSkillLibrary={() => setSkillView("skills")}
+          onUploadFiles={(files) => uploadFiles(files)}
+        />
+        {taskLibraryOpen && <TaskLibraryDialog tasks={tasks} onClose={() => setTaskLibraryOpen(false)} onEdit={editTask} onChanged={refreshTasks} />}
+        {taskDraft && <SaveTaskDialog draft={taskDraft} onClose={() => setTaskDraft(null)} onSaved={() => { setTaskDraft(null); refreshTasks(); }} />}
+        {spaceOpen && (
+          <SpaceDialog
+            onClose={() => setSpaceOpen(false)}
+            documents={documents}
+            onUploadFiles={(files) => uploadFiles(files)}
+            onDeleteDocument={deleteDocument}
+            onClearDocuments={() => api.clearDocuments().then(refreshDocuments)}
+            kgStatus={{ configured: kgConfigured, built: kgBuilt, building: kgBuilding, errors: kgErrors }}
+            onBuildKg={buildKg}
+            onViewKg={(f) => { setSpaceOpen(false); setKgViewerFile(f); }}
+            onDeleteKg={deleteKgHandler}
+          />
+        )}
+        {kgViewerFile && <KgViewerModal filename={kgViewerFile} onClose={() => setKgViewerFile(null)} />}
+      </>
+    );
+  }
+
+  const hasChat = messages.length > 0 || Boolean(streamingText) || Boolean(pendingApproval);
+  const shownActivity: typeof activity = {
+    ...activity,
+    skills: [...activity.skills, ...liveSkills
+      .filter((name) => !activity.skills.some((s) => s.name === name))
+      .map((name) => ({ name }))],
+  };
+
+  const sidebarEl = (
+    <Sidebar
+      open={sidebarOpen}
+      onCloseMobile={closeSidebarOnMobile}
+      threads={threads}
+      activeThreadId={activeThreadId}
+      onSelectThread={switchThread}
+      onNewChat={newChat}
+      onDeleteThread={deleteThreadHandler}
+      onSaveAsTask={(id) => { closeSidebarOnMobile(); startSaveTaskFlow(id); }}
+      onOpenTaskLibrary={() => { closeSidebarOnMobile(); setTaskLibraryOpen(true); }}
+      onOpenSpace={() => { closeSidebarOnMobile(); setSpaceOpen(true); }}
+      onOpenSearch={() => setSearchOpen(true)}
+      onOpenSkillLibrary={() => setSkillView("skills")}
+      canSaveTask={canSaveTask}
+    />
+  );
+
   return (
     <div className="app-shell">
-      <Sidebar
-        threads={threads}
-        activeThreadId={activeThreadId}
-        onSelectThread={switchThread}
-        onNewChat={newChat}
-        onDeleteThread={deleteThreadHandler}
-        onSaveAsTask={startSaveTaskFlow}
-        onOpenTaskLibrary={() => setTaskLibraryOpen(true)}
-        documents={documents}
-        onUploadFiles={(files) => uploadFiles(files, false)}
-        onDeleteDocument={deleteDocument}
-        onClearDocuments={() => api.clearDocuments().then(refreshDocuments)}
-        kgStatus={{ configured: kgConfigured, built: kgBuilt, building: kgBuilding, errors: kgErrors }}
-        onBuildKg={buildKg}
-        onViewKg={setKgViewerFile}
-        onDeleteKg={deleteKgHandler}
-        canSaveTask={canSaveTask}
-      />
+      {errorNotice}
+      {searchDialog}
+      <a className="chat-skip-link" href="#chat-message-input">Skip to message composer</a>
 
-      <main className="chat-main">
-        <div className="chat-scroll" ref={scrollRef}>
-          {messages.length === 0 && !streamingText && !pendingApproval ? (
-            <WelcomeScreen />
-          ) : (
-            <>
-              {messages.map((m, i) =>
-                m.role === "user" ? (
-                  <div key={i} className="chat-message user">
-                    {m.content}
-                  </div>
-                ) : (
-                  <div key={i} className="chat-message assistant">
-                    <AssistantMessage text={m.content} documents={documents} />
-                  </div>
-                ),
-              )}
+      <Dialog.Root open={mobileSidebar && sidebarOpen} onOpenChange={setSidebarOpen}>
+        {mobileSidebar ? (
+          <>
+            <Dialog.Overlay className="chat-drawer-overlay" />
+            <Dialog.Content className="chat-drawer" aria-describedby={undefined}>
+              <Dialog.Title className="sr-only">Chat navigation</Dialog.Title>
+              {sidebarEl}
+            </Dialog.Content>
+          </>
+        ) : sidebarEl}
 
-              {streamingText && (
-                <div className="chat-message assistant">
-                  <AssistantMessage text={streamingText} documents={documents} />
+        <main className="chat-main">
+          <header className="chat-topbar">
+            <Dialog.Trigger asChild>
+              <button className="icon-button chat-menu-toggle" aria-label="Open menu">
+                <Menu size={20} />
+              </button>
+            </Dialog.Trigger>
+            <span className="mobile-topbar-title">
+              {activeThreadId
+                ? threads.find((t) => t.thread_id === activeThreadId)?.title || "New chat"
+                : "New chat"}
+            </span>
+            {hasChat && narrowActivity && (
+              <button className="chat-activity-toggle" aria-label="Show conversation activity" onClick={() => setActivityOpen(true)}>
+                <PanelRight size={16} /><span>Activity</span>
+              </button>
+            )}
+            <span className="chat-topbar-detail">DigiFlex-AI</span>
+          </header>
+
+          <div className="chat-scroll" ref={scrollRef}>
+            {selectedSkill && (
+              <div className="chat-skill-indicator">
+                <Sparkles size={14} />
+                <span>Using skill: <strong>{selectedSkill}</strong></span>
+              </div>
+            )}
+            {messages.length === 0 && !streamingText && !pendingApproval ? (
+              <div className="chat-welcome">
+                <span className="chat-eyebrow">A little clarity starts here</span>
+                <h1>What can I help you with?</h1>
+                <p>Ask a question, untangle an idea, or work through something together.</p>
+                <div className="chat-suggestions" role="group" aria-label="Suggested prompts">
+                  {[
+                    ["Write something", "Help me write a clear, friendly email about "],
+                    ["Understand a topic", "Explain in simple terms how "],
+                    ["Find a fresh idea", "Help me brainstorm ideas for "],
+                  ].map(([label, prompt]) => (
+                    <button
+                      key={label}
+                      onClick={() => {
+                        setInput(prompt ?? "");
+                        document.getElementById("chat-message-input")?.focus();
+                      }}
+                    >
+                      {label}
+                    </button>
+                  ))}
                 </div>
-              )}
-
-              {status && !pendingApproval && <div className="status-line">{status === "Thinking..." ? "🤔" : "🔎"} {status}</div>}
-
-              {pendingApproval && <ApprovalCard approval={pendingApproval} onDecide={decideApproval} />}
-            </>
-          )}
-        </div>
-
-        <div className="composer">
-          <div className="composer-toolbar">
-            <UploadPopover
-              documents={documents}
-              tasks={tasks}
-              onUploadFiles={(files) => uploadFiles(files, true)}
-              onAttachSpaceFile={attachSpaceFile}
-              onPickTask={(name) => setInput(`#${name} `)}
-            />
+              </div>
+            ) : (
+              <>
+                {messages.map((m, i) =>
+                  m.role === "user" ? (
+                    <div key={i} className="chat-message user">{m.content}</div>
+                  ) : (
+                    <div key={i} className="chat-message assistant">
+                      <AssistantMessage text={m.content} documents={documents} />
+                    </div>
+                  ),
+                )}
+                {streamingText && (
+                  <div className="chat-message assistant">
+                    <AssistantMessage text={streamingText} documents={documents} />
+                  </div>
+                )}
+                {status && !pendingApproval && (
+                  <div className="status-line" role="status">
+                    {status === "Thinking..." ? "🤔" : status.startsWith("Running skill") ? <><Sparkles size={13} /> {status}</> : "🔎 " + status}
+                  </div>
+                )}
+                {pendingApproval && <ApprovalCard approval={pendingApproval} onDecide={decideApproval} />}
+              </>
+            )}
           </div>
-          <form
-            className="composer-input"
-            onSubmit={(e) => {
-              e.preventDefault();
-              sendMessage(input);
-            }}
-          >
-            <input
-              value={input}
-              onChange={(e) => setInput(e.target.value)}
-              placeholder="Type here"
-              disabled={busy || Boolean(pendingApproval)}
-            />
-            <button type="submit" className="icon-button send-button" disabled={busy || Boolean(pendingApproval)}>
-              <Send size={16} />
-            </button>
-          </form>
-        </div>
-      </main>
+
+          <div className="composer">
+            <form
+              className="composer-input"
+              onSubmit={(e) => {
+                e.preventDefault();
+                sendMessage(input);
+              }}
+            >
+              <textarea
+                id="chat-message-input"
+                aria-label="Message"
+                rows={2}
+                value={input}
+                onChange={(e) => setInput(e.target.value)}
+                onKeyDown={(e) => {
+                  if (e.key === "Enter" && !e.shiftKey && !e.nativeEvent.isComposing) {
+                    e.preventDefault();
+                    if (!pendingApproval) sendMessage(input);
+                  }
+                }}
+                placeholder="Ask anything…"
+                disabled={busy || Boolean(pendingApproval)}
+              />
+              <div className="composer-actions">
+                <UploadPopover
+                  documents={documents}
+                  tasks={tasks}
+                  onUploadFiles={(files) => uploadFiles(files)}
+                  onAttachSpaceFile={attachSpaceFile}
+                  onPickTask={(name) => setInput(`#${name} `)}
+                />
+                <button
+                  type="submit"
+                  aria-label="Send message"
+                  className="icon-button send-button"
+                  disabled={!input.trim() || busy || Boolean(pendingApproval)}
+                >
+                  <ArrowUp size={19} />
+                </button>
+              </div>
+            </form>
+            <p className="composer-note">Enter to send · Shift+Enter for a new line</p>
+            <p className="composer-note">AI can make mistakes. Double-check important details.</p>
+          </div>
+        </main>
+      </Dialog.Root>
+
+      {hasChat && !narrowActivity && (
+        <aside className="chat-activity" aria-label="Conversation activity">
+          <AgentPanel activity={shownActivity} documents={documents} />
+        </aside>
+      )}
+      <Dialog.Root open={hasChat && narrowActivity && activityOpen} onOpenChange={setActivityOpen}>
+        <Dialog.Portal>
+          <Dialog.Overlay className="chat-drawer-overlay" />
+          <Dialog.Content className="chat-activity-drawer" aria-describedby={undefined}>
+            <Dialog.Title className="sr-only">Conversation activity</Dialog.Title>
+            <AgentPanel activity={shownActivity} documents={documents} />
+          </Dialog.Content>
+        </Dialog.Portal>
+      </Dialog.Root>
 
       {taskLibraryOpen && (
-        <TaskLibraryDialog
-          tasks={tasks}
-          onClose={() => setTaskLibraryOpen(false)}
-          onEdit={editTask}
-          onChanged={refreshTasks}
-        />
+        <TaskLibraryDialog tasks={tasks} onClose={() => setTaskLibraryOpen(false)} onEdit={editTask} onChanged={refreshTasks} />
       )}
-
       {taskDraft && (
-        <SaveTaskDialog
-          draft={taskDraft}
-          onClose={() => setTaskDraft(null)}
-          onSaved={() => {
-            setTaskDraft(null);
-            refreshTasks();
-          }}
+        <SaveTaskDialog draft={taskDraft} onClose={() => setTaskDraft(null)} onSaved={() => { setTaskDraft(null); refreshTasks(); }} />
+      )}
+      {spaceOpen && (
+        <SpaceDialog
+          onClose={() => setSpaceOpen(false)}
+          documents={documents}
+          onUploadFiles={(files) => uploadFiles(files)}
+          onDeleteDocument={deleteDocument}
+          onClearDocuments={() => api.clearDocuments().then(refreshDocuments)}
+          kgStatus={{ configured: kgConfigured, built: kgBuilt, building: kgBuilding, errors: kgErrors }}
+          onBuildKg={buildKg}
+          onViewKg={(f) => { setSpaceOpen(false); setKgViewerFile(f); }}
+          onDeleteKg={deleteKgHandler}
         />
       )}
-
       {kgViewerFile && <KgViewerModal filename={kgViewerFile} onClose={() => setKgViewerFile(null)} />}
     </div>
+  );
+}
+
+export default function App() {
+  return (
+    <QueryClientProvider client={queryClient}>
+      <AppInner />
+    </QueryClientProvider>
   );
 }

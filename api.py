@@ -2,8 +2,9 @@
 FastAPI layer over the existing LangGraph/Streamlit backend modules.
 
 Drop this file into the SAME folder as shared_backend.py, langgraph_backend.py,
-documents_backend.py, tasks_backend.py, kg_backend.py (your existing project
-root) — it imports them directly and changes none of their logic. Run with:
+documents_backend.py, tasks_backend.py, kg_backend.py, skills_backend.py
+(your existing project root) — it imports them directly and changes none of
+their logic. Run with:
 
     uvicorn api:app --reload --port 8000
 
@@ -19,9 +20,10 @@ from typing import Any, Optional
 from fastapi import FastAPI, File, HTTPException, UploadFile
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse, StreamingResponse
-from langchain_core.messages import AIMessage, HumanMessage
+from fastapi.staticfiles import StaticFiles
+from langchain_core.messages import AIMessage, HumanMessage, ToolMessage
 from langgraph.types import Command
-from pydantic import BaseModel
+from pydantic import BaseModel, ValidationError
 
 from langgraph_backend import chatbot, delete_thread, maybe_generate_title, retrieve_all_threads
 from documents_backend import (
@@ -47,8 +49,10 @@ from kg_backend import (
     is_neo4j_configured,
     list_kg_filenames,
 )
+import skills_backend
+from file_gen_backend import GENERATED_DIR
 
-app = FastAPI(title="Optima API")
+app = FastAPI(title="DigiFlex-AI Assistant API")
 
 app.add_middleware(
     CORSMiddleware,
@@ -85,16 +89,41 @@ def _stream_graph_events(graph_input, thread_id: str):
     buffer = ""
     accumulated = ""
     got_text = False
+    skill_event_sent = False
 
     try:
         for chunk, metadata in chatbot.stream(graph_input, config=config, stream_mode="messages"):
             node = metadata.get("langgraph_node")
 
             if node == "tools":
-                yield _sse("status", text="Checking a source...")
+                tool_name = getattr(chunk, "name", None) or ""
+                yield _sse("tool_call", tool_name=tool_name)
+                yield _sse("status", text=f"Using {tool_name or 'tool'}…")
                 continue
 
-            if node not in ("chat_node", "task_passthrough"):
+            # Emit tool_call events from AIMessage tool_calls before execution
+            if node == "chat_node":
+                for tc in getattr(chunk, "tool_calls", None) or []:
+                    yield _sse("tool_call", tool_name=tc.get("name", ""), tool_args=tc.get("args", {}))
+
+            # Agent Skills: the skill_execution node's single final message
+            # carries which skill ran in additional_kwargs (set in
+            # langgraph_backend.skill_execution_node) — surface it once as
+            # its own event before the token text, so the frontend can show
+            # a "Using: <Skill Name>" indicator.
+            if node == "skill_execution" and not skill_event_sent:
+                meta = getattr(chunk, "additional_kwargs", None) or {}
+                if meta.get("skill_id"):
+                    yield _sse(
+                        "skill_selected",
+                        skill_id=meta.get("skill_id"),
+                        skill_name=meta.get("skill_name"),
+                        confidence=meta.get("confidence"),
+                        trigger=meta.get("trigger"),
+                    )
+                    skill_event_sent = True
+
+            if node not in ("chat_node", "task_passthrough", "skill_execution"):
                 continue
 
             token = chunk.content or ""
@@ -220,7 +249,59 @@ class NoteFileIn(BaseModel):
     filename: str
 
 
-@app.post("/api/threads/{thread_id}/note-file")
+@app.get("/api/threads/{thread_id}/activity")
+def threads_activity(thread_id: str):
+    """Derive activity (skills, tools, input/output files) from stored messages."""
+    config = {"configurable": {"thread_id": thread_id}}
+    state = chatbot.get_state(config)
+    messages = state.values.get("messages", []) if state.values else []
+
+    skills, tools, input_files, output_files = [], [], [], []
+    seen_skills, seen_tools, seen_in, seen_out = set(), set(), set(), set()
+
+    for m in messages:
+        if isinstance(m, HumanMessage):
+            # Files noted via note-file endpoint or [File: x] mentions
+            import re
+            for match in re.finditer(r"\[File:\s*([^\]]+)\]", m.content or ""):
+                fname = match.group(1).strip()
+                if fname not in seen_in:
+                    seen_in.add(fname)
+                    input_files.append(fname)
+            # note-file messages: "📎 Uploaded 'x' to this conversation."
+            note_match = re.match(r"📎 Uploaded '(.+)' to this conversation\.", m.content or "")
+            if note_match:
+                fname = note_match.group(1)
+                if fname not in seen_in:
+                    seen_in.add(fname)
+                    input_files.append(fname)
+        elif isinstance(m, AIMessage):
+            meta = getattr(m, "additional_kwargs", {}) or {}
+            if meta.get("skill_name") and meta["skill_name"] not in seen_skills:
+                seen_skills.add(meta["skill_name"])
+                skills.append({"name": meta["skill_name"]})
+            # Parse generated file links — handle optional spaces and any link text
+            for match in re.finditer(r"\[[^\]]+\]\(\s*(/api/generated/([^\s)]+))\s*\)", m.content or ""):
+                url = match.group(1).strip()
+                fname = match.group(2).strip()
+                if url not in seen_out:
+                    seen_out.add(url)
+                    output_files.append({"filename": fname, "url": url})
+        elif isinstance(m, ToolMessage):
+            name = getattr(m, "name", "") or ""
+            if name and name not in seen_tools:
+                seen_tools.add(name)
+                tools.append({"id": name, "name": name, "detail": "", "status": "used"})
+
+    return {
+        "skills": skills,
+        "tools": tools,
+        "input_files": input_files,
+        "output_files": output_files,
+    }
+
+
+
 def threads_note_file(thread_id: str, body: NoteFileIn):
     note = f"📎 Uploaded '{body.filename}' to this conversation."
     config = {"configurable": {"thread_id": thread_id}}
@@ -251,6 +332,14 @@ def documents_download(filename: str):
     if not doc or not os.path.exists(doc["file_path"]):
         raise HTTPException(404, "File not found")
     return FileResponse(doc["file_path"], filename=filename)
+
+
+@app.get("/api/generated/{filename}")
+def generated_download(filename: str):
+    path = os.path.join(GENERATED_DIR, filename)
+    if not os.path.exists(path):
+        raise HTTPException(404, "Generated file not found")
+    return FileResponse(path, filename=filename)
 
 
 @app.delete("/api/documents/{filename}")
@@ -371,6 +460,134 @@ def tasks_draft(body: TaskDraftIn):
     return {"instructions": instructions, "summary": summary, "schema_def": schema_def}
 
 
+# ========== Agent Skills ==========
+#
+# A separate platform capability from Tasks (per product decision — Tasks
+# stays untouched, explicit-invocation-only). Skills are auto-routed by
+# skills_backend.match_skill() inside the LangGraph graph itself
+# (skill_router_node in langgraph_backend.py), not from here — this section
+# is purely the Skill Library / Builder / Testing Playground CRUD surface.
+
+@app.get("/api/skills")
+def skills_list(category: Optional[str] = None, status: Optional[str] = None, source: Optional[str] = None):
+    return skills_backend.list_skills(category=category, status=status, source=source)
+
+
+class SkillCreateIn(BaseModel):
+    name: str
+    description: str
+    category: str
+    instructions: str
+    tools: list[str] = []
+    knowledge_sources: list[str] = []
+    example_prompts: list[str] = []
+    input_requirements: str = ""
+    output_format: str = ""
+
+
+@app.post("/api/skills")
+def skills_create(body: SkillCreateIn):
+    try:
+        return skills_backend.create_skill(**body.model_dump())
+    except (ValueError, ValidationError) as e:
+        raise HTTPException(400, str(e))
+
+
+@app.get("/api/skills/{skill_id}")
+def skills_get(skill_id: str):
+    skill = skills_backend.get_skill(skill_id)
+    if skill is None:
+        raise HTTPException(404, "Skill not found")
+    return skill
+
+
+class SkillContentIn(BaseModel):
+    content: str  # full raw SKILL.md text, as edited in the Skill Editor
+
+
+@app.put("/api/skills/{skill_id}")
+def skills_update(skill_id: str, body: SkillContentIn):
+    try:
+        return skills_backend.update_skill_content(skill_id, body.content)
+    except (ValueError, ValidationError) as e:
+        raise HTTPException(400, str(e))
+
+
+@app.post("/api/skills/{skill_id}/publish")
+def skills_publish(skill_id: str):
+    try:
+        return skills_backend.publish_skill(skill_id)
+    except (ValueError, ValidationError) as e:
+        raise HTTPException(400, str(e))
+
+
+@app.post("/api/skills/{skill_id}/disable")
+def skills_disable(skill_id: str):
+    try:
+        return skills_backend.disable_skill(skill_id)
+    except ValueError as e:
+        raise HTTPException(400, str(e))
+
+
+@app.post("/api/skills/{skill_id}/enable")
+def skills_enable(skill_id: str):
+    try:
+        return skills_backend.enable_skill(skill_id)
+    except ValueError as e:
+        raise HTTPException(400, str(e))
+
+
+@app.post("/api/skills/{skill_id}/rollback/{version_number}")
+def skills_rollback(skill_id: str, version_number: int):
+    try:
+        return skills_backend.rollback_skill(skill_id, version_number)
+    except ValueError as e:
+        raise HTTPException(400, str(e))
+
+
+@app.delete("/api/skills/{skill_id}")
+def skills_delete(skill_id: str):
+    try:
+        skills_backend.delete_skill(skill_id)
+        return {"ok": True}
+    except PermissionError as e:
+        raise HTTPException(403, str(e))
+
+
+class SkillTestIn(BaseModel):
+    message: str
+
+
+@app.post("/api/skills/{skill_id}/test")
+def skills_test(skill_id: str, body: SkillTestIn):
+    """Sandboxed execution for the Skill Builder's Testing Playground — runs
+    the skill in isolation (its own thread_id namespace) without touching
+    chatbot.db's real conversation state."""
+    def gen():
+        result = skills_backend.execute_skill(skill_id, body.message, thread_id=f"skill-test-{skill_id}")
+        yield _sse("token", text=result["content"])
+        yield _sse("done", full_text=result["content"], title=None, success=result["success"], error=result["error"])
+
+    return StreamingResponse(gen(), media_type="text/event-stream")
+
+
+@app.get("/api/skills/{skill_id}/executions")
+def skills_executions(skill_id: str, limit: int = 20):
+    return skills_backend.get_skill_executions(skill_id, limit=limit)
+
+
 @app.get("/api/health")
 def health():
     return {"ok": True}
+
+
+# ========== Serve the built React frontend (single-origin mode) ==========
+#
+# Only mounts if frontend/dist exists (i.e. you ran `npm run build`). Lets
+# both the app and the API be reachable through ONE port — the setup this
+# needs for an ngrok/Cloudflare Tunnel, or any single-service deployment.
+# During `npm run dev` (Vite on :5173 with its own proxy) this block simply
+# does nothing — it's harmless to leave in for local dev too.
+_frontend_dist = os.path.join(os.path.dirname(__file__), "frontend", "dist")
+if os.path.isdir(_frontend_dist):
+    app.mount("/", StaticFiles(directory=_frontend_dist, html=True), name="frontend")

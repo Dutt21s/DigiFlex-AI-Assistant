@@ -10,9 +10,11 @@ from datetime import datetime
 import sqlite3
 
 from shared_backend import llm, title_llm, search_tool, retrieve_documents
+from file_gen_backend import generate_file
 from tasks_backend import run_task, tasks_summary_for_prompt
+import skills_backend
 
-tools = [search_tool, retrieve_documents, run_task]
+tools = [search_tool, retrieve_documents, run_task, generate_file]
 llm_with_tools = llm.bind_tools(tools)
 
 
@@ -26,7 +28,7 @@ def build_system_prompt() -> SystemMessage:
         "'latest' anything — trust this date over any year you might "
         "otherwise assume, and build search queries using the actual "
         "current year above, never an older one from training.\n\n"
-        "You have three tools available:\n"
+        "You have four tools available:\n"
         "1. web_search — for current events, facts, or anything you're not "
         "confident about from your own knowledge.\n"
         "2. retrieve_documents — for anything that could be found in files "
@@ -36,7 +38,13 @@ def build_system_prompt() -> SystemMessage:
         "this when the user's request matches one of the saved tasks "
         "below, or when their message contains an explicit #task-name "
         "reference (treat that as a direct instruction to run that exact "
-        "task, calling run_task with that name).\n\n"
+        "task, calling run_task with that name).\n"
+        "4. generate_file — create a downloadable file (PDF, DOCX, XLSX, "
+        "PPTX, HTML, CSV, TXT, or ZIP) whenever the user asks to create, "
+        "export, save, or download any document. Always call this tool "
+        "when the user wants a file — never say you can't create files. "
+        "The tool returns a markdown download link; include it verbatim "
+        "in your reply so the user can click it.\n\n"
         f"Saved tasks currently available:\n{tasks_list}\n\n"
         "CITATIONS — web_search and retrieve_documents each give you a "
         "ready-made citation tag alongside every piece of content they "
@@ -65,6 +73,57 @@ trimmer = trim_messages(
 class ChatState(TypedDict):
     messages: Annotated[list[BaseMessage], add_messages]
     thread_title: Optional[str]
+    # Agent Skills routing — set by skill_router_node, consumed (and reset)
+    # by skill_execution_node. Plain (non-Annotated) fields are last-write-
+    # wins in LangGraph, so returning None here each turn clears it cleanly.
+    active_skill_id: Optional[str]
+    active_skill_confidence: Optional[float]
+    active_skill_trigger: Optional[str]
+
+
+# ========== Agent Skills: router + execution node ==========
+#
+# Entry point for every turn. Runs BEFORE the main chat_node, as a
+# deterministic (non-LLM-judgment) pre-step: explicit "#skill-slug" mention
+# first, then semantic similarity against published skills. No match routes
+# straight into the existing, completely unmodified chat_node — ordinary
+# chat behavior is unaffected whenever no skill applies.
+
+def skill_router_node(state: ChatState):
+    last_human = next((m for m in reversed(state["messages"]) if isinstance(m, HumanMessage)), None)
+    if last_human is None or not last_human.content:
+        return {"active_skill_id": None, "active_skill_confidence": None, "active_skill_trigger": None}
+
+    match = skills_backend.match_skill(last_human.content)
+    if match is None:
+        return {"active_skill_id": None, "active_skill_confidence": None, "active_skill_trigger": None}
+
+    skill_id, confidence, trigger = match
+    return {"active_skill_id": skill_id, "active_skill_confidence": confidence, "active_skill_trigger": trigger}
+
+
+def route_after_skill_router(state: ChatState):
+    return "skill_execution" if state.get("active_skill_id") else "chat_node"
+
+
+def skill_execution_node(state: ChatState, config):
+    last_human = next((m for m in reversed(state["messages"]) if isinstance(m, HumanMessage)), None)
+    skill_id = state["active_skill_id"]
+    thread_id = config.get("configurable", {}).get("thread_id", "")
+
+    result = skills_backend.execute_skill(skill_id, last_human.content if last_human else "", thread_id)
+
+    ai_msg = AIMessage(
+        content=result["content"],
+        additional_kwargs={
+            "skill_id": skill_id,
+            "skill_name": result["skill_name"],
+            "confidence": state.get("active_skill_confidence"),
+            "trigger": state.get("active_skill_trigger"),
+        },
+    )
+    # Reset routing state so the next turn starts from a clean slate.
+    return {"messages": [ai_msg], "active_skill_id": None, "active_skill_confidence": None, "active_skill_trigger": None}
 
 
 def chat_node(state: ChatState):
@@ -76,7 +135,7 @@ def chat_node(state: ChatState):
 def route_after_chat(state: ChatState):
     last_message = state["messages"][-1]
     if getattr(last_message, "tool_calls", None):
-        return "human_review"
+        return "tools"
     return END
 
 
@@ -137,12 +196,21 @@ conn = sqlite3.connect("chatbot.db", check_same_thread=False)
 checkpointer = SqliteSaver(conn)
 
 graph = StateGraph(ChatState)
+graph.add_node("skill_router", skill_router_node)
+graph.add_node("skill_execution", skill_execution_node)
 graph.add_node("chat_node", chat_node)
 graph.add_node("human_review", human_review_node)
 graph.add_node("tools", tool_node)
 graph.add_node("task_passthrough", task_passthrough_node)
 
-graph.add_edge(START, "chat_node")
+# Every turn enters through the Skill Router first. A confident match
+# (explicit #slug or semantic) short-circuits straight to skill_execution
+# and END; no match falls into chat_node exactly as before this feature
+# existed — the default conversational path is unchanged.
+graph.add_edge(START, "skill_router")
+graph.add_conditional_edges("skill_router", route_after_skill_router)
+graph.add_edge("skill_execution", END)
+
 graph.add_conditional_edges("chat_node", route_after_chat)
 graph.add_conditional_edges("tools", route_after_tools)
 graph.add_edge("task_passthrough", END)

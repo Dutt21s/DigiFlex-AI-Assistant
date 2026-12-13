@@ -11,6 +11,8 @@ export type MessageSegment =
   | { type: "citation"; sources: CitationSource[] };
 
 const CITATION_RE = /\[([^\]]+)\]\((https?:\/\/[^\s)]+)\)/g;
+// Matches generated file links like [name](/api/generated/file.pdf) — relative URLs
+const GENERATED_RE = /\[([^\]]+)\]\(\s*(\/api\/generated\/[^\s)]+)\s*\)/g;
 // Private-use unicode char — will never collide with real message text, and
 // marked won't try to interpret it as markdown syntax, so splitting the
 // rendered HTML back on this token is safe.
@@ -22,6 +24,10 @@ const ALLOWED_TAGS = [
   "table", "thead", "tbody", "tr", "th", "td", "a",
 ];
 const ALLOWED_ATTR = ["href", "title", "start", "align"];
+
+// Regex to pre-process generated file links before markdown rendering
+// so they survive DOMPurify (which strips relative hrefs by default).
+const GENERATED_LINK_RE = /\[([^\]]+)\]\(\s*(\/api\/generated\/[^\s)]+)\s*\)/g;
 
 /**
  * Splits raw assistant markdown into a sequence of rendered-HTML chunks and
@@ -81,11 +87,20 @@ export function parseMessageIntoSegments(text: string): MessageSegment[] {
 }
 
 function renderMarkdown(text: string): string {
-  const raw = marked.parse(text, { async: false, gfm: true }) as string;
+  // Replace /api/generated/ relative links with absolute-looking ones so
+  // DOMPurify doesn't strip the href. We use a data-generated marker so
+  // AssistantMessage can detect and intercept the click.
+  const preprocessed = text.replace(
+    GENERATED_LINK_RE,
+    (_, label, url) => `[${label}](${url.trim()})`,
+  );
+  const raw = marked.parse(preprocessed, { async: false, gfm: true }) as string;
   return DOMPurify.sanitize(raw, {
     ALLOWED_TAGS,
     ALLOWED_ATTR,
     ALLOW_DATA_ATTR: false,
     ALLOW_ARIA_ATTR: false,
+    // Allow relative /api/ hrefs
+    ALLOWED_URI_REGEXP: /^(?:(?:https?|mailto|ftp|tel):|[^a-z]|[a-z+.-]+(?:[^a-z+.\-:]|$)|\/api\/)/i,
   });
 }
