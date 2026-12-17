@@ -21,8 +21,13 @@ from langchain_core.tools import tool
 
 from doc_markdown import parse_markdown
 
-GENERATED_DIR = "generated_files"
-os.makedirs(GENERATED_DIR, exist_ok=True)
+import storage
+
+
+def generated_dir() -> str:
+    """The current user's folder for generated files:
+    data/{workspace}/{user}/generated/ (DFX-15)."""
+    return storage.generated_dir()
 
 
 def _safe_name(name: str, ext: str) -> str:
@@ -32,7 +37,7 @@ def _safe_name(name: str, ext: str) -> str:
     if not stem.lower().endswith(ext.lower()):
         stem = f"{stem}{ext}"
     # Avoid collisions
-    candidate = os.path.join(GENERATED_DIR, stem)
+    candidate = os.path.join(generated_dir(), stem)
     if os.path.exists(candidate):
         base = Path(stem).stem
         stem = f"{base}_{uuid.uuid4().hex[:6]}{ext}"
@@ -71,7 +76,7 @@ def _make_pdf(content: str, filename: str) -> str:
     from reportlab.platypus import HRFlowable, Paragraph, SimpleDocTemplate, Spacer, Table, TableStyle
 
     fname = _safe_name(filename, ".pdf")
-    path = os.path.join(GENERATED_DIR, fname)
+    path = os.path.join(generated_dir(), fname)
 
     doc = SimpleDocTemplate(
         path, pagesize=A4,
@@ -163,7 +168,7 @@ def _make_docx(content: str, filename: str) -> str:
     from docx.shared import Pt
 
     fname = _safe_name(filename, ".docx")
-    path = os.path.join(GENERATED_DIR, fname)
+    path = os.path.join(generated_dir(), fname)
 
     doc = Document()
     # Paragraph spacing comes from the style, not from empty paragraphs.
@@ -230,7 +235,7 @@ def _make_xlsx(content: str, filename: str) -> str:
     from openpyxl.styles import Font
 
     fname = _safe_name(filename, ".xlsx")
-    path = os.path.join(GENERATED_DIR, fname)
+    path = os.path.join(generated_dir(), fname)
 
     wb = openpyxl.Workbook()
 
@@ -285,7 +290,7 @@ def _make_pptx(content: str, filename: str) -> str:
     from pptx.util import Inches, Pt
 
     fname = _safe_name(filename, ".pptx")
-    path = os.path.join(GENERATED_DIR, fname)
+    path = os.path.join(generated_dir(), fname)
 
     prs = Presentation()
     blank_layout = prs.slide_layouts[1]  # Title and Content
@@ -327,7 +332,7 @@ def _make_pptx(content: str, filename: str) -> str:
 
 def _make_html(content: str, filename: str) -> str:
     fname = _safe_name(filename, ".html")
-    path = os.path.join(GENERATED_DIR, fname)
+    path = os.path.join(generated_dir(), fname)
     # If content is already a full HTML doc, write as-is; otherwise wrap it.
     if content.strip().lower().startswith("<!doctype") or content.strip().lower().startswith("<html"):
         html = content
@@ -366,7 +371,7 @@ def _make_html(content: str, filename: str) -> str:
 
 def _make_csv(content: str, filename: str) -> str:
     fname = _safe_name(filename, ".csv")
-    path = os.path.join(GENERATED_DIR, fname)
+    path = os.path.join(generated_dir(), fname)
 
     try:
         rows_data = json.loads(content)
@@ -390,7 +395,7 @@ def _make_csv(content: str, filename: str) -> str:
 
 def _make_txt(content: str, filename: str) -> str:
     fname = _safe_name(filename, ".txt")
-    path = os.path.join(GENERATED_DIR, fname)
+    path = os.path.join(generated_dir(), fname)
     with open(path, "w", encoding="utf-8") as f:
         f.write(content)
     return fname
@@ -404,7 +409,7 @@ def _make_zip(content: str, filename: str) -> str:
     Each entry becomes a file inside the zip.
     """
     fname = _safe_name(filename, ".zip")
-    path = os.path.join(GENERATED_DIR, fname)
+    path = os.path.join(generated_dir(), fname)
 
     try:
         files = json.loads(content)

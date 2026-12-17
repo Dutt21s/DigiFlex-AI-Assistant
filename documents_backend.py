@@ -1,50 +1,46 @@
 """
 Space: the registry of uploaded documents.
 
-Since DFX-11, uploaded files are stored under a generated name
-(`uploaded_docs/<uuid><ext>`) and the name the user sees lives only in the
-`documents.filename` column. Nothing builds a path from a client-supplied
-name any more: callers look the stored path up with get_document_path(),
-which also refuses any stored path that resolves outside UPLOAD_DIR.
+Since DFX-11, uploaded files are stored under a generated name and the name
+the user sees lives only in the `documents.filename` column. Nothing builds
+a path from a client-supplied name: callers look the stored path up with
+get_document_path(), which refuses any stored path outside the user's
+uploads folder.
+
+Since DFX-15 every row belongs to a user in a workspace (the request
+context) and files live in data/{workspace}/{user}/uploads/. Every query
+here is scoped to the current context; the start-up clean-up walks all
+users, each under its own context.
 """
 import hashlib
 import logging
 import os
-import sqlite3
 import uuid
 from datetime import datetime, timezone
 from typing import BinaryIO, Optional, Union
 
-from shared_backend import ingest_file as _ingest_file_rag, clear_documents as _clear_vectorstore, UPLOAD_DIR
+from shared_backend import ingest_file as _ingest_file_rag
 import shared_backend
 import extract_backend
+import db
+import request_context
+import storage
 from safe_paths import UploadTooLarge, check_extension, clean_display_name, max_upload_bytes, stored_path_inside
 
-DOCS_DB_PATH = "chatbot.db"
 CHUNK_SIZE = 1024 * 1024
 log = logging.getLogger(__name__)
 
 
-# Columns added after the table first shipped (DFX-102); added in place.
-_ADDED_COLUMNS = {"size": "INTEGER", "content_hash": "TEXT", "source_thread_id": "TEXT"}
-
-
 def _get_conn():
-    conn = sqlite3.connect(DOCS_DB_PATH, check_same_thread=False)
-    conn.execute("""
-        CREATE TABLE IF NOT EXISTS documents (
-            filename TEXT PRIMARY KEY,
-            file_path TEXT NOT NULL,
-            uploaded_at TEXT NOT NULL,
-            rag_chunks INTEGER DEFAULT 0
-        )
-    """)
-    have = {r[1] for r in conn.execute("PRAGMA table_info(documents)")}
-    for column, kind in _ADDED_COLUMNS.items():
-        if column not in have:
-            conn.execute(f"ALTER TABLE documents ADD COLUMN {column} {kind}")
-    conn.commit()
-    return conn
+    return db.connect()
+
+
+def _owner(ctx=None) -> tuple[str, str]:
+    ctx = ctx or request_context.current()
+    return ctx.workspace_id, ctx.user_id
+
+
+OWNER = "workspace_id = ? AND user_id = ?"
 
 
 def file_sha256(path: str) -> str:
@@ -68,7 +64,7 @@ def _discard(*paths: Optional[str]):
 
 def store_upload(raw_name: str, data: Union[bytes, BinaryIO], max_bytes: Optional[int] = None) -> tuple[str, str]:
     """Validate the name and type, then write the content to
-    UPLOAD_DIR/<uuid><ext>. Returns (display_name, stored_path).
+    the user's uploads folder as <uuid><ext>. Returns (display_name, stored_path).
 
     Raises ValueError for a bad name or type (nothing is written) and
     UploadTooLarge past the size limit (the partial file is removed).
@@ -77,8 +73,7 @@ def store_upload(raw_name: str, data: Union[bytes, BinaryIO], max_bytes: Optiona
     ext = check_extension(display_name)
     limit = max_bytes if max_bytes is not None else max_upload_bytes()
 
-    os.makedirs(UPLOAD_DIR, exist_ok=True)
-    stored_path = os.path.join(UPLOAD_DIR, f"{uuid.uuid4().hex}{ext}")
+    stored_path = os.path.join(storage.uploads_dir(), f"{uuid.uuid4().hex}{ext}")
     part_path = stored_path + ".part"
     try:
         written = 0
@@ -101,7 +96,7 @@ def store_upload(raw_name: str, data: Union[bytes, BinaryIO], max_bytes: Optiona
 
 
 def _unique_name(conn, name: str) -> str:
-    existing = {r[0] for r in conn.execute("SELECT filename FROM documents")}
+    existing = {r[0] for r in conn.execute(f"SELECT filename FROM documents WHERE {OWNER}", _owner())}
     if name not in existing:
         return name
     stem, ext = os.path.splitext(name)
@@ -122,24 +117,26 @@ def register_upload(display_name: str, file_path: str) -> dict:
     digest = file_sha256(file_path)
     conn = _get_conn()
     try:
-        for (existing,) in conn.execute("SELECT filename FROM documents WHERE content_hash = ?", (digest,)).fetchall():
+        for (existing,) in conn.execute(
+                f"SELECT filename FROM documents WHERE {OWNER} AND content_hash = ?", (*_owner(), digest)).fetchall():
             if get_document_path(existing) is not None:
                 _discard(file_path)
                 return {**find_document(filename=existing), "duplicate": True}
         name = _unique_name(conn, display_name)
         conn.execute(
-            "INSERT INTO documents (filename, file_path, uploaded_at, rag_chunks, size, content_hash) VALUES (?, ?, ?, 0, ?, ?)",
-            (name, file_path, datetime.now(timezone.utc).isoformat(), os.path.getsize(file_path), digest),
+            "INSERT INTO documents (workspace_id, user_id, filename, file_path, uploaded_at, rag_chunks, size, content_hash) "
+            "VALUES (?, ?, ?, ?, ?, 0, ?, ?)",
+            (*_owner(), name, file_path, datetime.now(timezone.utc).isoformat(), os.path.getsize(file_path), digest),
         )
         conn.commit()
         try:
             num_chunks = _ingest_file_rag(file_path, source_name=name)
         except BaseException:
-            conn.execute("DELETE FROM documents WHERE filename = ?", (name,))
+            conn.execute(f"DELETE FROM documents WHERE {OWNER} AND filename = ?", (*_owner(), name))
             conn.commit()
             _discard(file_path, extract_backend.sidecar_path(file_path))
             raise
-        conn.execute("UPDATE documents SET rag_chunks = ? WHERE filename = ?", (num_chunks, name))
+        conn.execute(f"UPDATE documents SET rag_chunks = ? WHERE {OWNER} AND filename = ?", (num_chunks, *_owner(), name))
         conn.commit()
     finally:
         conn.close()
@@ -176,12 +173,12 @@ def _size_of(path: str, stored: Optional[int]) -> Optional[int]:
 
 
 def list_documents() -> list[dict]:
-    """Space, newest first. `status` is "ready" when text was indexed, or
-    "no_text" when none could be read (DFX-102)."""
+    """The current user's Space, newest first. `status` is "ready" when text
+    was indexed, or "no_text" when none could be read (DFX-102)."""
     conn = _get_conn()
     rows = conn.execute(
         "SELECT filename, file_path, uploaded_at, rag_chunks, size, source_thread_id "
-        "FROM documents ORDER BY uploaded_at DESC"
+        f"FROM documents WHERE {OWNER} ORDER BY uploaded_at DESC", _owner()
     ).fetchall()
     conn.close()
     return [
@@ -206,8 +203,8 @@ def set_source_thread(filenames: list[str], thread_id: str) -> None:
         return
     conn = _get_conn()
     conn.executemany(
-        "UPDATE documents SET source_thread_id = ? WHERE filename = ? AND source_thread_id IS NULL",
-        [(thread_id, name) for name in filenames],
+        f"UPDATE documents SET source_thread_id = ? WHERE {OWNER} AND filename = ? AND source_thread_id IS NULL",
+        [(thread_id, *_owner(), name) for name in filenames],
     )
     conn.commit()
     conn.close()
@@ -222,56 +219,74 @@ def find_document(file_id: Optional[str] = None, filename: Optional[str] = None)
 
 
 def get_document_path(display_name: str) -> Optional[str]:
-    """The stored path for a document in Space, or None if there is no such
-    document, its file is gone, or its stored path points outside UPLOAD_DIR."""
+    """The stored path for a document in the user's Space, or None if there
+    is no such document, its file is gone, or its stored path points outside
+    the user's uploads folder."""
     conn = _get_conn()
-    row = conn.execute("SELECT file_path FROM documents WHERE filename = ?", (display_name,)).fetchone()
+    row = conn.execute(f"SELECT file_path FROM documents WHERE {OWNER} AND filename = ?",
+                       (*_owner(), display_name)).fetchone()
     conn.close()
     if not row:
         return None
     path = row[0]
-    if not stored_path_inside(UPLOAD_DIR, path):
-        log.warning("Refusing document %r: stored path %r is outside %s", display_name, path, UPLOAD_DIR)
+    folder = storage.uploads_dir(create=False)
+    if not stored_path_inside(folder, path):
+        log.warning("Refusing document %r: stored path %r is outside %s", display_name, path, folder)
         return None
     return path if os.path.isfile(path) else None
 
 
 def remove_document(filename: str):
-    """Removes a file from Space and deletes it from disk — but only if its
-    stored path is inside UPLOAD_DIR. Its already-embedded RAG chunks remain
-    in the shared FAISS index (FAISS has no targeted delete here; use
-    clear_all_documents() for a full reset)."""
+    """Removes a file from the user's Space, its chunks from search, and the
+    file from disk — but only if its stored path is inside the user's
+    uploads folder."""
     conn = _get_conn()
-    row = conn.execute("SELECT file_path FROM documents WHERE filename = ?", (filename,)).fetchone()
-    conn.execute("DELETE FROM documents WHERE filename = ?", (filename,))
+    row = conn.execute(f"SELECT file_path FROM documents WHERE {OWNER} AND filename = ?", (*_owner(), filename)).fetchone()
+    conn.execute(f"DELETE FROM documents WHERE {OWNER} AND filename = ?", (*_owner(), filename))
     conn.commit()
     conn.close()
     if not row:
         return
-    if not stored_path_inside(UPLOAD_DIR, row[0]):
-        log.warning("Not deleting %r: stored path is outside %s", row[0], UPLOAD_DIR)
+    # Its chunks leave the search index, so no answer can use it (DFX-102).
+    shared_backend.remove_from_index(filename)
+    folder = storage.uploads_dir(create=False)
+    if not stored_path_inside(folder, row[0]):
+        log.warning("Not deleting %r: stored path is outside %s", row[0], folder)
         return
     if os.path.isfile(row[0]):
         os.remove(row[0])
     extract_backend.remove_sidecar(row[0])
-    # Its chunks leave the search index, so no answer can use it (DFX-102).
-    shared_backend.remove_from_index(filename)
 
 
 def clear_all_documents():
-    _clear_vectorstore()
+    """Empty the current user's Space (other users are untouched)."""
+    shared_backend.clear_owner_chunks()
     conn = _get_conn()
-    conn.execute("DELETE FROM documents")
+    conn.execute(f"DELETE FROM documents WHERE {OWNER}", _owner())
     conn.commit()
     conn.close()
 
 
+def owners() -> list[request_context.RequestContext]:
+    """Every user with files in Space (for start-up maintenance)."""
+    conn = _get_conn()
+    rows = conn.execute("SELECT DISTINCT workspace_id, user_id FROM documents").fetchall()
+    conn.close()
+    return [request_context.RequestContext(user_id=u, workspace_id=w) for w, u in rows]
+
+
 def audit_stored_paths() -> list[dict]:
-    """Log (and return) registry rows whose stored path resolves outside
-    UPLOAD_DIR — e.g. written by a traversal upload before DFX-11."""
-    bad = [d for d in list_documents() if not stored_path_inside(UPLOAD_DIR, d["file_path"])]
-    for d in bad:
-        log.warning("Document %r has a stored path outside %s: %r", d["filename"], UPLOAD_DIR, d["file_path"])
+    """Log (and return) registry rows whose stored path resolves outside the
+    owner's uploads folder — e.g. written by a traversal upload before DFX-11."""
+    bad = []
+    for ctx in owners():
+        with request_context.use(ctx):
+            folder = storage.uploads_dir(create=False)
+            for d in list_documents():
+                if not stored_path_inside(folder, d["file_path"]):
+                    log.warning("Document %r of %s/%s has a stored path outside %s: %r",
+                                d["filename"], ctx.workspace_id, ctx.user_id, folder, d["file_path"])
+                    bad.append(d)
     return bad
 
 
@@ -294,7 +309,7 @@ def reindex_missing() -> list[str]:
             log.warning("Could not re-index %r: %s", d["filename"], e)
             continue
         conn = _get_conn()
-        conn.execute("UPDATE documents SET rag_chunks = ? WHERE filename = ?", (chunks, d["filename"]))
+        conn.execute(f"UPDATE documents SET rag_chunks = ? WHERE {OWNER} AND filename = ?", (chunks, *_owner(), d["filename"]))
         conn.commit()
         conn.close()
         if chunks:
@@ -307,14 +322,15 @@ def reindex_missing() -> list[str]:
 def backfill_metadata() -> int:
     """Fill in size and content hash for files uploaded before DFX-102."""
     conn = _get_conn()
-    rows = conn.execute("SELECT filename FROM documents WHERE content_hash IS NULL OR size IS NULL").fetchall()
+    rows = conn.execute(f"SELECT filename FROM documents WHERE {OWNER} AND (content_hash IS NULL OR size IS NULL)",
+                        _owner()).fetchall()
     filled = 0
     for (name,) in rows:
         path = get_document_path(name)
         if path is None:
             continue
-        conn.execute("UPDATE documents SET size = ?, content_hash = ? WHERE filename = ?",
-                     (os.path.getsize(path), file_sha256(path), name))
+        conn.execute(f"UPDATE documents SET size = ?, content_hash = ? WHERE {OWNER} AND filename = ?",
+                     (os.path.getsize(path), file_sha256(path), *_owner(), name))
         filled += 1
     conn.commit()
     conn.close()
@@ -322,14 +338,23 @@ def backfill_metadata() -> int:
 
 
 def space_maintenance() -> None:
-    """Startup clean-up, run in the background: drop index chunks of files
-    no longer in Space, fill in metadata, and index every Space file that is
-    missing from search (DFX-102, DFX-106)."""
+    """Startup clean-up, run in the background for every user: drop index
+    chunks of files no longer in Space, fill in metadata, and index every
+    Space file that is missing from search (DFX-102, DFX-106)."""
     try:
-        removed = shared_backend.purge_orphan_chunks(d["filename"] for d in list_documents())
+        valid = set()
+        for ctx in owners():
+            with request_context.use(ctx):
+                valid |= {(ctx.workspace_id, ctx.user_id, d["filename"]) for d in list_documents()}
+        removed = shared_backend.purge_orphan_chunks(valid)
         if removed:
             log.info("Removed %d search chunks of files no longer in Space", removed)
-        backfill_metadata()
     except Exception:
         log.exception("Space clean-up failed")
-    reindex_missing()
+    for ctx in owners():
+        with request_context.use(ctx):
+            try:
+                backfill_metadata()
+            except Exception:
+                log.exception("Space metadata backfill failed for %s/%s", ctx.workspace_id, ctx.user_id)
+            reindex_missing()

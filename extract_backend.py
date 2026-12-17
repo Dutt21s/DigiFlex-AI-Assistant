@@ -245,7 +245,12 @@ def to_markdown(path: str) -> str:
 
 def sidecar_path(path: str) -> str:
     """Where a stored upload's Markdown is kept. Built from the generated
-    stored name only, never from a user-supplied name."""
+    stored name only, never from a user-supplied name. A file in a user's
+    data/{workspace}/{user}/uploads/ gets its copy in the sibling extracted/
+    folder (DFX-15); anything else uses EXTRACT_DIR."""
+    folder = os.path.dirname(os.path.normpath(path))
+    if os.path.basename(folder) == "uploads":
+        return os.path.join(os.path.dirname(folder), "extracted", os.path.basename(path) + ".md")
     return os.path.join(EXTRACT_DIR, os.path.basename(path) + ".md")
 
 
@@ -260,7 +265,7 @@ def markdown_for(path: str) -> str:
     except OSError:
         pass
     text = to_markdown(path)
-    os.makedirs(EXTRACT_DIR, exist_ok=True)
+    os.makedirs(os.path.dirname(sidecar), exist_ok=True)
     tmp = sidecar + ".part"
     with open(tmp, "w", encoding="utf-8") as f:
         f.write(text)

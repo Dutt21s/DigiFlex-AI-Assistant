@@ -105,15 +105,16 @@ class BlockTest(unittest.TestCase):
 
 class RenderTest(unittest.TestCase):
     def setUp(self):
-        self._orig = fg.GENERATED_DIR
-        fg.GENERATED_DIR = tempfile.mkdtemp(prefix="docgen-test-")
+        self._orig = fg.generated_dir
+        self._dir = tempfile.mkdtemp(prefix="docgen-test-")
+        fg.generated_dir = lambda: self._dir
 
     def tearDown(self):
-        fg.GENERATED_DIR = self._orig
+        fg.generated_dir = self._orig
 
     def test_docx(self):
         from docx import Document
-        doc = Document(os.path.join(fg.GENERATED_DIR, fg._make_docx(SAMPLE, "report")))
+        doc = Document(os.path.join(self._dir, fg._make_docx(SAMPLE, "report")))
         paras = doc.paragraphs
         all_text = "\n".join(p.text for p in paras)
         self.assertNotIn("**", all_text)
@@ -146,7 +147,7 @@ class RenderTest(unittest.TestCase):
         self.assertLessEqual(sum(1 for p in paras if not p.text.strip()), 2)
 
     def test_pdf(self):
-        path = os.path.join(fg.GENERATED_DIR, fg._make_pdf(SAMPLE, "report"))
+        path = os.path.join(self._dir, fg._make_pdf(SAMPLE, "report"))
         with open(path, "rb") as f:
             data = f.read()
         self.assertTrue(data.startswith(b"%PDF"))

@@ -18,7 +18,8 @@ from langchain_openai import ChatOpenAI
 from langchain_neo4j import Neo4jGraph, LLMGraphTransformer
 from langchain_text_splitters import RecursiveCharacterTextSplitter
 
-from shared_backend import LOADER_MAP, UPLOAD_DIR, KG_MODEL
+from shared_backend import LOADER_MAP, KG_MODEL
+import request_context
 
 load_dotenv()
 
@@ -471,16 +472,16 @@ def build_knowledge_graph_for_file(filename: str, progress_callback=None) -> dic
 
     if html:
         graph.query(
-            "MERGE (d:KGFile {filename: $filename}) "
+            "MERGE (d:KGFile {filename: $filename, workspace_id: $workspace_id, user_id: $user_id}) "
             "SET d.html = $html, d.node_count = $node_count, d.rel_count = $rel_count, "
             "d.built_at = $built_at",
-            params={
-                "filename": filename,
-                "html": html,
-                "node_count": total_nodes,
-                "rel_count": total_rels,
-                "built_at": datetime.now(timezone.utc).isoformat(),
-            },
+            params=_owner_params(
+                filename=filename,
+                html=html,
+                node_count=total_nodes,
+                rel_count=total_rels,
+                built_at=datetime.now(timezone.utc).isoformat(),
+            ),
         )
 
     return {
@@ -494,13 +495,25 @@ def build_knowledge_graph_for_file(filename: str, progress_callback=None) -> dic
     }
 
 
+# KGFile records belong to a user in a workspace (DFX-15); records saved
+# before have no owner properties and count as the default user's.
+_OWNED = ("coalesce(d.workspace_id, 'default') = $workspace_id "
+          "AND coalesce(d.user_id, 'default') = $user_id")
+
+
+def _owner_params(**params) -> dict:
+    ctx = request_context.current()
+    return {"workspace_id": ctx.workspace_id, "user_id": ctx.user_id, **params}
+
+
 def get_kg_for_file(filename: str):
     graph = _get_graph()
     _verify_graph_reachable(graph)
     result = graph.query(
-        "MATCH (d:KGFile {filename: $filename}) RETURN d.html AS html, d.node_count AS node_count, "
-        "d.rel_count AS rel_count, d.built_at AS built_at",
-        params={"filename": filename},
+        f"MATCH (d:KGFile {{filename: $filename}}) WHERE {_OWNED} "
+        "RETURN d.html AS html, d.node_count AS node_count, d.rel_count AS rel_count, d.built_at AS built_at "
+        "ORDER BY d.built_at DESC LIMIT 1",
+        params=_owner_params(filename=filename),
     )
     if not result:
         return None
@@ -513,7 +526,7 @@ def get_kg_for_file(filename: str):
 def list_kg_filenames() -> set:
     try:
         graph = _get_graph()
-        result = graph.query("MATCH (d:KGFile) RETURN d.filename AS filename")
+        result = graph.query(f"MATCH (d:KGFile) WHERE {_OWNED} RETURN d.filename AS filename", params=_owner_params())
         return {r["filename"] for r in result}
     except Exception:
         return set()
@@ -521,4 +534,5 @@ def list_kg_filenames() -> set:
 
 def delete_kg_for_file(filename: str):
     graph = _get_graph()
-    graph.query("MATCH (d:KGFile {filename: $filename}) DETACH DELETE d", params={"filename": filename})
+    graph.query(f"MATCH (d:KGFile {{filename: $filename}}) WHERE {_OWNED} DETACH DELETE d",
+                params=_owner_params(filename=filename))

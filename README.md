@@ -113,6 +113,21 @@ types with enough distinct names to be worth checking.
 
 ---
 
+**Users, workspaces and data (DFX-15).** Every record belongs to a user in
+a workspace: `user_id` / `workspace_id` on every table, and every query is
+scoped to the request's context (`request_context.py`). Until sign-in
+exists, every request runs as the user `default` in workspace `default`.
+Files live in `data/{workspace}/{user}/` (`uploads/`, `extracted/`,
+`generated/`). `db.py` is the only way into SQLite: per-thread connections in
+WAL mode with a busy timeout, and numbered migrations that run by themselves
+on first use. The database is backed up to `data/backups/` before a
+migration changes existing data. Migration 3 copied the old `uploaded_docs/`,
+`extracted_md/` and `generated_files/` into `data/default/default/`; the old
+folders are no longer used and can be deleted once you've checked the app.
+For local multi-user checks, `DFX_TRUST_CONTEXT_HEADERS=1` lets the
+`X-User-Id` / `X-Workspace-Id` headers pick the user — never set it on a
+shared server.
+
 **File processing (DFX-106).** Every upload is converted to Markdown once,
 when it's uploaded (`extract_backend.py`), and saved as
 `extracted_md/<stored name>.md`; search indexing, attached-file answers and
