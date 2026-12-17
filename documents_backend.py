@@ -126,13 +126,30 @@ def save_and_register(raw_name: str, data: Union[bytes, BinaryIO]) -> tuple[str,
 
 # ---------- lookups ----------
 
+def file_id_for(stored_path: str) -> str:
+    """A document's stable id: its generated stored name without the
+    extension (DFX-99). Unlike the display name, it never changes."""
+    return os.path.splitext(os.path.basename(stored_path))[0]
+
+
 def list_documents() -> list[dict]:
     conn = _get_conn()
     rows = conn.execute(
         "SELECT filename, file_path, uploaded_at, rag_chunks FROM documents ORDER BY uploaded_at DESC"
     ).fetchall()
     conn.close()
-    return [{"filename": r[0], "file_path": r[1], "uploaded_at": r[2], "rag_chunks": r[3]} for r in rows]
+    return [
+        {"filename": r[0], "file_id": file_id_for(r[1]), "file_path": r[1], "uploaded_at": r[2], "rag_chunks": r[3]}
+        for r in rows
+    ]
+
+
+def find_document(file_id: Optional[str] = None, filename: Optional[str] = None) -> Optional[dict]:
+    """The Space document with this file_id (preferred) or display name."""
+    for d in list_documents():
+        if (file_id and d["file_id"] == file_id) or (not file_id and filename and d["filename"] == filename):
+            return d
+    return None
 
 
 def get_document_path(display_name: str) -> Optional[str]:

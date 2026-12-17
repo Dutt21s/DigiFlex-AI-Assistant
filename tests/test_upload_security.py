@@ -378,5 +378,59 @@ class LookupTest(ApiTestBase):
         loader.assert_not_called()
 
 
+
+class AttachmentApiTest(ApiTestBase):
+    """DFX-99: structured attachments on chat messages."""
+
+    def test_upload_and_list_return_a_stable_file_id(self):
+        r = self.upload("notes.txt")
+        file_id = r.json()["file_id"]
+        self.assertRegex(file_id, r"^[0-9a-f]{32}$")
+        self.assertEqual(self.stored_files(), [file_id + ".txt"])
+        listed = self.client.get("/api/documents").json()
+        self.assertEqual([(d["filename"], d["file_id"]) for d in listed], [("notes.txt", file_id)])
+
+    def test_attachments_resolve_by_id_to_the_current_name(self):
+        self.upload("notes.txt")
+        second = self.upload("notes.txt").json()  # saved as "notes (2).txt"
+        resolved = api._resolve_attachments([api.AttachmentIn(file_id=second["file_id"], filename="notes.txt")])
+        self.assertEqual(resolved, [{"file_id": second["file_id"], "filename": "notes (2).txt"}])
+        by_name = api._resolve_attachments([api.AttachmentIn(filename="notes.txt")])
+        self.assertEqual(by_name[0]["filename"], "notes.txt")
+        dup = api._resolve_attachments([api.AttachmentIn(file_id=second["file_id"])] * 2)
+        self.assertEqual(len(dup), 1)
+
+    def test_chat_rejects_unknown_attachment_and_empty_message(self):
+        r = self.client.post("/api/chat/stream", json={
+            "thread_id": "t1", "message": "analyse", "attachments": [{"file_id": "f" * 32, "filename": "gone.docx"}]})
+        self.assertEqual(r.status_code, 400)
+        self.assertIn("'gone.docx' is no longer in Space", r.json()["detail"])
+        r = self.client.post("/api/chat/stream", json={"thread_id": "t1", "message": "  "})
+        self.assertEqual(r.status_code, 400)
+        too_many = [{"filename": f"f{i}.txt"} for i in range(api.MAX_ATTACHMENTS_PER_MESSAGE + 1)]
+        r = self.client.post("/api/chat/stream", json={"thread_id": "t1", "message": "x", "attachments": too_many})
+        self.assertEqual(r.status_code, 400)
+
+    def test_history_and_activity_show_attachments(self):
+        from langchain_core.messages import AIMessage, HumanMessage
+        files = [{"file_id": "a" * 32, "filename": "report.docx"}]
+        state = mock.Mock(values={"messages": [
+            HumanMessage(content="analyse the file", additional_kwargs={"attachments": files}),
+            AIMessage(content="It is a report."),
+            HumanMessage(content="old style [File: legacy.pdf]"),
+        ]}, tasks=[])
+        with mock.patch.object(api.chatbot, "get_state", return_value=state):
+            msgs = self.client.get("/api/threads/t1/messages").json()
+            activity = self.client.get("/api/threads/t1/activity").json()
+        self.assertEqual(msgs[0], {"role": "user", "content": "analyse the file", "attachments": files})
+        self.assertNotIn("attachments", msgs[2])
+        self.assertEqual(activity["input_files"], ["report.docx", "legacy.pdf"])
+
+    def test_attachment_text_is_extracted_from_space(self):
+        self.upload("notes.txt", body=b"Policy number DX-4471.")
+        self.assertEqual(shared.load_attachment_text("notes.txt"), "Policy number DX-4471.")
+        self.assertIsNone(shared.load_attachment_text("missing.txt"))
+
+
 if __name__ == "__main__":
     unittest.main()

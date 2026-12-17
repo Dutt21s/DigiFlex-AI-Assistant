@@ -1,8 +1,15 @@
 export type Role = "user" | "assistant";
 
+/** A Space file attached to a message (DFX-99). */
+export interface Attachment {
+  file_id: string;
+  filename: string;
+}
+
 export interface Message {
   role: Role;
   content: string;
+  attachments?: Attachment[];
 }
 
 export interface ThreadSummary {
@@ -55,6 +62,7 @@ export interface ToolDecisionRecord {
 
 export interface DocumentItem {
   filename: string;
+  file_id: string;
   file_path: string;
   uploaded_at: string;
   rag_chunks: number;

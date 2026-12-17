@@ -29,12 +29,15 @@ from langgraph_backend import chatbot, delete_thread, maybe_generate_title, retr
 from documents_backend import (
     audit_stored_paths,
     clear_all_documents,
+    file_id_for,
+    find_document,
     get_document_path,
     remove_document,
     list_documents,
     store_upload,
     upload_and_register,
 )
+from attachments import MAX_ATTACHMENTS_PER_MESSAGE, attachments_of
 from safe_paths import UploadTooLarge, max_upload_bytes, resolve_inside
 from kg_backend import (
     build_knowledge_graph_for_file,
@@ -186,14 +189,41 @@ def _stream_graph_events(graph_input, thread_id: str):
 
 # ========== Chat ==========
 
+class AttachmentIn(BaseModel):
+    file_id: Optional[str] = None
+    filename: Optional[str] = None
+
+
 class ChatMessageIn(BaseModel):
     thread_id: str
-    message: str
+    message: str = ""
+    attachments: list[AttachmentIn] = []
+
+
+def _resolve_attachments(items: list[AttachmentIn]) -> list[dict]:
+    """Check each attachment is a document in Space and return it as
+    stored on the message: {file_id, filename} with the current name."""
+    if len(items) > MAX_ATTACHMENTS_PER_MESSAGE:
+        raise HTTPException(400, f"Attach at most {MAX_ATTACHMENTS_PER_MESSAGE} files to one message.")
+    resolved, seen = [], set()
+    for item in items:
+        doc = find_document(file_id=item.file_id, filename=item.filename)
+        if doc is None:
+            name = item.filename or item.file_id or "This file"
+            raise HTTPException(400, f"'{name}' is no longer in Space. Remove it and attach it again.")
+        if doc["file_id"] not in seen:
+            seen.add(doc["file_id"])
+            resolved.append({"file_id": doc["file_id"], "filename": doc["filename"]})
+    return resolved
 
 
 @app.post("/api/chat/stream")
 def chat_stream(body: ChatMessageIn):
-    graph_input = {"messages": [HumanMessage(content=body.message)]}
+    files = _resolve_attachments(body.attachments)
+    if not body.message.strip() and not files:
+        raise HTTPException(400, "The message is empty.")
+    kwargs = {"attachments": files} if files else {}
+    graph_input = {"messages": [HumanMessage(content=body.message, additional_kwargs=kwargs)]}
     return StreamingResponse(
         _stream_graph_events(graph_input, body.thread_id), media_type="text/event-stream"
     )
@@ -261,7 +291,11 @@ def threads_messages(thread_id: str):
     result = []
     for m in messages:
         if isinstance(m, HumanMessage):
-            result.append({"role": "user", "content": m.content or ""})
+            item = {"role": "user", "content": m.content or ""}
+            files = attachments_of(m)
+            if files:
+                item["attachments"] = [{"file_id": f.get("file_id"), "filename": f["filename"]} for f in files]
+            result.append(item)
         elif isinstance(m, AIMessage):
             content = m.content or ""
             if not content:
@@ -313,9 +347,10 @@ def threads_activity(thread_id: str):
 
     for m in messages:
         if isinstance(m, HumanMessage):
-            # Files noted via note-file endpoint or [File: x] mentions
-            for match in re.finditer(r"\[File:\s*([^\]]+)\]", m.content or ""):
-                fname = match.group(1).strip()
+            # Attached files (DFX-99), and [File: x] mentions in older messages
+            mentioned = [a["filename"] for a in attachments_of(m)]
+            mentioned += [x.strip() for x in re.findall(r"\[File:\s*([^\]]+)\]", m.content or "")]
+            for fname in mentioned:
                 if fname not in seen_in:
                     seen_in.add(fname)
                     input_files.append(fname)
@@ -450,7 +485,7 @@ def documents_upload(file: UploadFile = File(...)):
         name, num_chunks = upload_and_register(display_name, path)
     except Exception as e:
         raise HTTPException(400, f"Couldn't read '{display_name}': {e}")
-    return {"filename": name, "rag_chunks": num_chunks}
+    return {"filename": name, "file_id": file_id_for(path), "rag_chunks": num_chunks}
 
 
 @app.get("/api/documents/{filename}/download")

@@ -19,7 +19,7 @@ import {
   Paperclip,
   X,
 } from "lucide-react";
-import type { ThreadSummary, DocumentItem } from "../types";
+import type { Attachment, ThreadSummary, DocumentItem } from "../types";
 import { AttachmentChips } from "./AttachmentChips";
 
 /** Compass rose SVG — decorative illustration matching the Figma design */
@@ -56,11 +56,11 @@ interface LandingPageProps {
   /** Composer state lives in App so attachments reach the first message. */
   text: string;
   onTextChange: (text: string) => void;
-  attachments: string[];
+  attachments: Attachment[];
   uploading: boolean;
   canSend: boolean;
   onSend: () => void;
-  onRemoveAttachment: (filename: string) => void;
+  onRemoveAttachment: (fileId: string) => void;
   onAttachSpaceFile: (filename: string) => void;
   onNewChat: () => void;
   onSelectThread: (id: string) => void;

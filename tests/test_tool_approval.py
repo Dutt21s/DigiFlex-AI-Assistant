@@ -17,6 +17,7 @@ import uuid
 from langchain_core.language_models.chat_models import BaseChatModel
 from langchain_core.messages import AIMessage, ToolMessage
 from langchain_core.outputs import ChatGeneration, ChatResult
+from langchain_core.runnables import RunnableConfig
 from langchain_core.tools import tool
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
@@ -58,10 +59,15 @@ def web_search(query: str) -> str:
     return f"results for {query}"
 
 
+RETRIEVE_SCOPES: list = []  # the attached-file scope each retrieve_documents run saw (DFX-99)
+ATTACHMENT_TEXTS: dict = {}  # filename -> extracted text for attached files
+
+
 @tool
-def retrieve_documents(query: str) -> str:
+def retrieve_documents(query: str, config: RunnableConfig) -> str:
     """Search uploaded documents."""
     TOOL_RUNS.append(("retrieve_documents", {"query": query}))
+    RETRIEVE_SCOPES.append(((config or {}).get("configurable") or {}).get("attached_files"))
     return f"docs for {query}"
 
 
@@ -81,6 +87,7 @@ def _install_stubs():
     shared.title_llm = FAKE_LLM
     shared.search_tool = web_search
     shared.retrieve_documents = retrieve_documents
+    shared.load_attachment_text = lambda name: ATTACHMENT_TEXTS.get(name)
     sys.modules["shared_backend"] = shared
 
     fg = types.ModuleType("file_gen_backend")

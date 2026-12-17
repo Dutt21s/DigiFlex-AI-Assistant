@@ -1,4 +1,7 @@
 from langchain_core.tools import tool
+from langchain_core.runnables import RunnableConfig
+from functools import lru_cache
+import attachments
 from langchain_core.documents import Document
 from langchain_openai import ChatOpenAI
 from ddgs import DDGS
@@ -157,6 +160,31 @@ def ingest_file(file_path: str, source_name: str | None = None) -> int:
     return len(chunks)
 
 
+@lru_cache(maxsize=32)
+def _extract_text(path: str, mtime: float) -> str:
+    loader_fn = LOADER_MAP.get(Path(path).suffix.lower())
+    if loader_fn is None:
+        return ""
+    docs = loader_fn(path)
+    parts = []
+    for d in docs:
+        label = d.metadata.get("sheet") or (f"Slide {d.metadata['slide']}" if "slide" in d.metadata else None)
+        parts.append(f"[{label}]\n{d.page_content}" if label and len(docs) > 1 else d.page_content)
+    return "\n\n".join(p for p in parts if p and p.strip())
+
+
+def load_attachment_text(filename: str) -> str | None:
+    """Extracted text of a Space document by its display name, or None if it
+    is no longer in Space. Cached per file version (OCR and PDF parsing
+    would otherwise run again on every turn)."""
+    from documents_backend import get_document_path  # documents_backend imports this module
+
+    path = get_document_path(filename)
+    if path is None:
+        return None
+    return _extract_text(path, os.path.getmtime(path))
+
+
 def clear_documents():
     global vectorstore
     vectorstore = None
@@ -164,16 +192,39 @@ def clear_documents():
         shutil.rmtree(FAISS_INDEX_DIR)
 
 
+def search_documents(query: str, files: list[str] | None = None, k: int = 4) -> list[Document]:
+    """Similarity search over Space; limited to `files` (display names)
+    when given. A filtered search scans the whole index, so other documents
+    can't crowd the attached ones out of the results (DFX-99)."""
+    if vectorstore is None:
+        return []
+    if not files:
+        return vectorstore.similarity_search(query, k=k)
+    allowed = set(files)
+    return vectorstore.similarity_search(
+        query,
+        k=k,
+        filter=lambda md: md.get("source") in allowed,
+        fetch_k=max(vectorstore.index.ntotal, k),
+    )
+
+
 @tool
-def retrieve_documents(query: str) -> str:
+def retrieve_documents(query: str, config: RunnableConfig) -> str:
     """Search the user's uploaded documents (PDF, Word, Excel, PowerPoint,
     images, text files, etc.) for information relevant to the query. Use
-    this whenever the question could relate to something the user uploaded."""
+    this whenever the question could relate to something the user uploaded.
+    In a conversation with attached files it searches only those files."""
+    files = attachments.scoped_files(config)
     if vectorstore is None:
         return "No documents have been uploaded yet."
 
-    results = vectorstore.similarity_search(query, k=4)
+    results = search_documents(query, files)
     if not results:
+        if files:
+            return ("Nothing relevant was found in the attached files ("
+                    + ", ".join(files) + "). Tell the user the attached files don't cover this; "
+                    "do not answer from other files.")
         return "No relevant information found in the uploaded documents."
 
     formatted = []
