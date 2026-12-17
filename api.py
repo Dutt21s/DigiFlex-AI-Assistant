@@ -2,7 +2,7 @@
 FastAPI layer over the existing LangGraph/Streamlit backend modules.
 
 Drop this file into the SAME folder as shared_backend.py, langgraph_backend.py,
-documents_backend.py, tasks_backend.py, kg_backend.py, skills_backend.py
+documents_backend.py, kg_backend.py, skills_backend.py
 (your existing project root) — it imports them directly and changes none of
 their logic. Run with:
 
@@ -36,16 +36,6 @@ from documents_backend import (
     upload_and_register,
 )
 from safe_paths import UploadTooLarge, max_upload_bytes, resolve_inside
-from tasks_backend import (
-    delete_task,
-    distill_task_instructions,
-    generate_task_summary,
-    get_task,
-    infer_schema_from_message,
-    list_tasks,
-    save_task,
-    update_task,
-)
 from kg_backend import (
     build_knowledge_graph_for_file,
     delete_kg_for_file,
@@ -149,7 +139,7 @@ def _stream_graph_events(graph_input, thread_id: str):
                     )
                     skill_event_sent = True
 
-            if node not in ("chat_node", "task_passthrough", "skill_execution"):
+            if node not in ("chat_node", "skill_execution"):
                 continue
 
             token = chunk.content or ""
@@ -544,57 +534,9 @@ def kg_build(filename: str):
     return StreamingResponse(gen(), media_type="text/event-stream")
 
 
-# ========== Tasks ==========
-
-@app.get("/api/tasks")
-def tasks_list():
-    return list_tasks()
-
-
-class TaskIn(BaseModel):
-    name: str
-    summary: str
-    instructions: str
-    schema_def: dict
-
-
-@app.post("/api/tasks")
-def tasks_create(body: TaskIn):
-    save_task(body.name, body.summary, body.instructions, body.schema_def)
-    return {"ok": True}
-
-
-@app.put("/api/tasks/{original_name}")
-def tasks_update(original_name: str, body: TaskIn):
-    if get_task(original_name) is None:
-        raise HTTPException(404, "Task not found")
-    update_task(original_name, body.name, body.summary, body.instructions, body.schema_def)
-    return {"ok": True}
-
-
-@app.delete("/api/tasks/{name}")
-def tasks_delete(name: str):
-    delete_task(name)
-    return {"ok": True}
-
-
-class TaskDraftIn(BaseModel):
-    transcript: str
-    final_answer: str
-
-
-@app.post("/api/tasks/draft")
-def tasks_draft(body: TaskDraftIn):
-    instructions = distill_task_instructions(body.transcript)
-    summary = generate_task_summary(instructions)
-    schema_def = infer_schema_from_message(body.final_answer)
-    return {"instructions": instructions, "summary": summary, "schema_def": schema_def}
-
-
 # ========== Agent Skills ==========
 #
-# A separate platform capability from Tasks (per product decision — Tasks
-# stays untouched, explicit-invocation-only). Skills are auto-routed by
+# Skills are auto-routed by
 # skills_backend.match_skill() inside the LangGraph graph itself
 # (skill_router_node in langgraph_backend.py), not from here — this section
 # is purely the Skill Library / Builder / Testing Playground CRUD surface.

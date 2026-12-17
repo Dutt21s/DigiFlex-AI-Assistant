@@ -8,7 +8,6 @@ export const EMPTY_ACTIVITY: ThreadActivity = { skills: [], tools: [], input_fil
 const TOOL_LABELS: Record<string, string> = {
   web_search: "Web search",
   retrieve_documents: "Document search",
-  run_task: "Saved task",
   generate_file: "File generation",
 };
 

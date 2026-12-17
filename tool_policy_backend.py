@@ -48,11 +48,6 @@ TOOL_CATALOG: dict[str, dict] = {
         "description": "Runs read-only analysis over uploaded spreadsheets (used by skills).",
         "risk": "read",
     },
-    "run_task": {
-        "label": "Run saved task",
-        "description": "Runs one of your saved task templates.",
-        "risk": "write",
-    },
     "generate_file": {
         "label": "Create files",
         "description": "Creates a downloadable file (PDF, DOCX, XLSX, PPTX, …) on the server.",

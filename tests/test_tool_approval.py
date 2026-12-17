@@ -66,13 +66,6 @@ def retrieve_documents(query: str) -> str:
 
 
 @tool
-def run_task(task_name: str, user_input: str) -> str:
-    """Run a saved task."""
-    TOOL_RUNS.append(("run_task", {"task_name": task_name, "user_input": user_input}))
-    return f"task {task_name} output"
-
-
-@tool
 def generate_file(file_type: str, filename: str, content: str) -> str:
     """Create a file."""
     TOOL_RUNS.append(("generate_file", {"file_type": file_type, "filename": filename, "content": content}))
@@ -93,11 +86,6 @@ def _install_stubs():
     fg = types.ModuleType("file_gen_backend")
     fg.generate_file = generate_file
     sys.modules["file_gen_backend"] = fg
-
-    tb = types.ModuleType("tasks_backend")
-    tb.run_task = run_task
-    tb.tasks_summary_for_prompt = lambda: "(none)"
-    sys.modules["tasks_backend"] = tb
 
     sb = types.ModuleType("skills_backend")
     sb.match_skill = lambda text: None
@@ -163,7 +151,6 @@ class ToolApprovalTest(unittest.TestCase):
         self.assertEqual(policy.get_policy("web_search"), "auto")
         self.assertEqual(policy.get_policy("retrieve_documents"), "auto")
         self.assertEqual(policy.get_policy("generate_file"), "ask")
-        self.assertEqual(policy.get_policy("run_task"), "ask")
         self.assertEqual(policy.get_policy("some_unclassified_tool"), "ask")  # unknown → destructive
 
     # ---------- DFX-9 ----------
@@ -213,13 +200,13 @@ class ToolApprovalTest(unittest.TestCase):
         state = self.start(AIMessage(content="", tool_calls=[
             call("web_search", {"query": "q"}, "s1"),
             call("generate_file", {"file_type": "pdf", "filename": "a.pdf", "content": "c"}, "g1"),
-            call("run_task", {"task_name": "t", "user_input": "u"}, "r1"),
+            call("generate_file", {"file_type": "pdf", "filename": "b.pdf", "content": "c"}, "g2"),
         ]))
         payload = self.interrupt_payload(state)
         # Only the two `ask` calls are put to the user; web_search is auto.
-        self.assertEqual({c["tool_call_id"] for c in payload["tool_calls"]}, {"g1", "r1"})
+        self.assertEqual({c["tool_call_id"] for c in payload["tool_calls"]}, {"g1", "g2"})
 
-        state = self.resume({"decisions": {"g1": {"action": "approve"}, "r1": {"action": "skip"}}})
+        state = self.resume({"decisions": {"g1": {"action": "approve"}, "g2": {"action": "skip"}}})
         self.assertEqual(sorted(r[0] for r in TOOL_RUNS), ["generate_file", "web_search"])
         self.assert_every_call_answered(state)
         self.assertEqual(state.values["messages"][-1].content, "final answer")
@@ -227,7 +214,7 @@ class ToolApprovalTest(unittest.TestCase):
     def test_missing_decision_defaults_to_skip(self):
         self.start(AIMessage(content="", tool_calls=[
             call("generate_file", {"file_type": "pdf", "filename": "a.pdf", "content": "c"}, "g1"),
-            call("run_task", {"task_name": "t", "user_input": "u"}, "r1"),
+            call("generate_file", {"file_type": "pdf", "filename": "b.pdf", "content": "c"}, "g2"),
         ]))
         state = self.resume({"decisions": {"g1": {"action": "approve"}}})
         self.assertEqual([r[0] for r in TOOL_RUNS], ["generate_file"])
@@ -287,15 +274,9 @@ class ToolApprovalTest(unittest.TestCase):
             policy.set_policy("web_search", "sometimes")
         with self.assertRaises(ValueError):
             policy.set_policy("not_a_tool", "auto")
-        policy.set_policy("run_task", "auto")
-        self.assertEqual(policy.reset_policy("run_task"), "ask")
-        self.assertEqual(policy.get_policy("run_task"), "ask")
-
-    def test_run_task_alone_passes_through(self):
-        state = self.start(AIMessage(content="", tool_calls=[
-            call("run_task", {"task_name": "t", "user_input": "u"}, "r1")]))
-        state = self.resume({"action": "approve"})
-        self.assertEqual(state.values["messages"][-1].content, "task t output")
+        policy.set_policy("generate_file", "auto")
+        self.assertEqual(policy.reset_policy("generate_file"), "ask")
+        self.assertEqual(policy.get_policy("generate_file"), "ask")
 
 
 if __name__ == "__main__":

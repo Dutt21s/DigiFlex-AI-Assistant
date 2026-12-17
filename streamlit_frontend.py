@@ -6,10 +6,6 @@ from langgraph.types import Command
 from documents_backend import (
     save_and_register, list_documents, remove_document, clear_all_documents,
 )
-from tasks_backend import (
-    list_tasks, get_task, save_task, update_task, delete_task,
-    distill_task_instructions, generate_task_summary, infer_schema_from_message,
-)
 from kg_backend import (
     is_neo4j_configured, build_knowledge_graph_for_file, get_kg_for_file,
     list_kg_filenames, delete_kg_for_file,
@@ -20,7 +16,6 @@ from langchain_core.messages import HumanMessage, AIMessage
 THINK_START = "<think>"
 THINK_END = "</think>"
 
-FIELD_TYPES = ["string", "integer", "number", "boolean"]
 UPLOAD_TYPES = ["pdf", "docx", "doc", "txt", "md", "xlsx", "xls", "pptx", "png", "jpg", "jpeg"]
 
 
@@ -255,195 +250,6 @@ def render_message_with_citations(role, content):
             st.markdown(content)
 
 
-# ---------- Shared schema editor (used by both Save and Edit dialogs) ----------
-
-def _render_field_row(f, cols, key_prefix, field_kind):
-    f['name'] = cols[0].text_input(
-        "Field name", value=f['name'], key=f"{key_prefix}_{field_kind}name_{f['_id']}", label_visibility="collapsed"
-    )
-    f['type'] = cols[1].selectbox(
-        "Type", FIELD_TYPES, index=FIELD_TYPES.index(f.get('type', 'string')),
-        key=f"{key_prefix}_{field_kind}type_{f['_id']}", label_visibility="collapsed",
-    )
-    f['description'] = cols[2].text_input(
-        "Description", value=f.get('description', ''),
-        key=f"{key_prefix}_{field_kind}desc_{f['_id']}", label_visibility="collapsed",
-    )
-    return cols[3].button("🗑", key=f"{key_prefix}_{field_kind}del_{f['_id']}")
-
-
-def _render_schema_editor(schema_def, key_prefix):
-    schema_def['is_list'] = st.checkbox(
-        "This task produces a list of repeated records (a table)",
-        value=schema_def.get('is_list', False),
-        key=f"{key_prefix}_is_list",
-    )
-
-    st.caption("Table / record fields" if schema_def['is_list'] else "Fields")
-    fields = schema_def['fields']
-    for f in list(fields):
-        cols = st.columns([3, 2, 4, 1])
-        if _render_field_row(f, cols, key_prefix, "f"):
-            fields.remove(f)
-            st.rerun(scope="fragment")
-
-    if st.button("➕ Add field", key=f"{key_prefix}_addfield"):
-        fields.append({"_id": str(uuid.uuid4())[:8], "name": "", "type": "string", "description": ""})
-        st.rerun(scope="fragment")
-
-    if schema_def.get('is_list'):
-        st.divider()
-        st.caption("Additional whole-response fields (not part of the table — e.g. a summary or next steps)")
-        extra_fields = schema_def.setdefault('extra_fields', [])
-        for f in list(extra_fields):
-            cols = st.columns([3, 2, 4, 1])
-            if _render_field_row(f, cols, key_prefix, "e"):
-                extra_fields.remove(f)
-                st.rerun(scope="fragment")
-
-        if st.button("➕ Add extra field", key=f"{key_prefix}_addextra"):
-            extra_fields.append({"_id": str(uuid.uuid4())[:8], "name": "", "type": "string", "description": ""})
-            st.rerun(scope="fragment")
-    else:
-        schema_def.setdefault('extra_fields', [])
-
-
-# ---------- Save-as-Task flow ----------
-
-def start_save_task_flow(thread_id=None) -> bool:
-    if thread_id is None or thread_id == st.session_state['thread_id']:
-        messages_for_draft = st.session_state['message_history']
-    else:
-        raw_messages = load_conversation(thread_id)
-        messages_for_draft = convert_messages_for_display(raw_messages)
-
-    if not any(m['role'] == 'assistant' for m in messages_for_draft):
-        st.error("This conversation has no assistant reply yet — nothing to save.")
-        return False
-
-    transcript_lines = []
-    for m in messages_for_draft:
-        role = "User" if m['role'] == 'user' else "Assistant"
-        transcript_lines.append(f"{role}: {m['content']}")
-    transcript = "\n\n".join(transcript_lines)
-    final_answer = messages_for_draft[-1]['content']
-
-    with st.spinner("Distilling this conversation into a reusable task..."):
-        instructions = distill_task_instructions(transcript)
-        summary = generate_task_summary(instructions)
-        schema_def = infer_schema_from_message(final_answer)
-
-    st.session_state['task_draft'] = {
-        "name": "", "summary": summary, "instructions": instructions, "schema": schema_def,
-    }
-    st.session_state['show_save_task_dialog'] = True
-    return True
-
-
-@st.dialog("💾 Save as Task", width="large")
-def save_task_dialog():
-    st.session_state['show_save_task_dialog'] = False
-    draft = st.session_state['task_draft']
-
-    draft['name'] = st.text_input("Task name (e.g. plan-my-day — used as #plan-my-day)", value=draft['name'])
-    draft['summary'] = st.text_input("One-line summary", value=draft['summary'])
-    draft['instructions'] = st.text_area("Reusable instructions", value=draft['instructions'], height=150)
-
-    st.markdown("**Output schema**")
-    _render_schema_editor(draft['schema'], key_prefix="save")
-
-    st.divider()
-    col_save, col_cancel = st.columns(2)
-    if col_save.button("✅ Save Task", use_container_width=True, type="primary"):
-        if not draft['name'].strip():
-            st.error("Please give the task a name.")
-        else:
-            save_task(draft['name'].strip(), draft['summary'], draft['instructions'], draft['schema'])
-            st.session_state.pop('task_draft', None)
-            st.rerun()
-    if col_cancel.button("Cancel", use_container_width=True):
-        st.session_state.pop('task_draft', None)
-        st.rerun()
-
-
-# ---------- Edit Task flow ----------
-
-def start_edit_task_flow(task_name: str) -> bool:
-    task = get_task(task_name)
-    if task is None:
-        st.error("That task no longer exists.")
-        return False
-    st.session_state['task_edit_draft'] = {
-        "original_name": task['name'],
-        "name": task['name'],
-        "summary": task['summary'],
-        "instructions": task['instructions'],
-        "schema": task['schema'],
-    }
-    st.session_state['show_edit_task_dialog'] = True
-    return True
-
-
-@st.dialog("✏️ Edit Task", width="large")
-def edit_task_dialog():
-    st.session_state['show_edit_task_dialog'] = False
-    draft = st.session_state['task_edit_draft']
-
-    draft['name'] = st.text_input("Task name", value=draft['name'])
-    draft['summary'] = st.text_input("One-line summary", value=draft['summary'])
-    draft['instructions'] = st.text_area("Reusable instructions", value=draft['instructions'], height=150)
-
-    st.markdown("**Output schema**")
-    _render_schema_editor(draft['schema'], key_prefix="edit")
-
-    st.divider()
-    col_save, col_cancel = st.columns(2)
-    if col_save.button("✅ Save Changes", use_container_width=True, type="primary"):
-        if not draft['name'].strip():
-            st.error("Please give the task a name.")
-        else:
-            update_task(
-                draft['original_name'], draft['name'].strip(),
-                draft['summary'], draft['instructions'], draft['schema'],
-            )
-            st.session_state.pop('task_edit_draft', None)
-            st.rerun()
-    if col_cancel.button("Cancel", use_container_width=True):
-        st.session_state.pop('task_edit_draft', None)
-        st.rerun()
-
-
-@st.dialog("🗂 Task Library", width="large")
-def task_library_dialog():
-    st.session_state['show_task_library'] = False
-
-    tasks = list_tasks()
-    if not tasks:
-        st.info("No saved tasks yet. Save one from an active conversation using '💾 Save as Task'.")
-    for t in tasks:
-        with st.expander(f"**{t['name']}** — {t['summary']}"):
-            st.markdown(f"**Instructions:**\n\n{t['instructions']}")
-            st.markdown("**Schema:**")
-            st.caption("List of records" if t['schema'].get('is_list') else "Single record")
-            for f in t['schema']['fields']:
-                st.write(f"- `{f['name']}` ({f['type']}) — {f.get('description', '')}")
-            if t['schema'].get('extra_fields'):
-                st.caption("Extra whole-response fields:")
-                for f in t['schema']['extra_fields']:
-                    st.write(f"- `{f['name']}` ({f['type']}) — {f.get('description', '')}")
-            st.caption(f"Created: {t['created_at']}")
-
-            col_edit, col_delete = st.columns(2)
-            if col_edit.button("✏️ Edit", key=f"edit_task_{t['name']}", use_container_width=True):
-                if start_edit_task_flow(t['name']):
-                    st.rerun()
-            if col_delete.button("🗑️ Delete task", key=f"del_task_{t['name']}", use_container_width=True):
-                delete_task(t['name'])
-                st.rerun()
-    if st.button("Close"):
-        st.rerun()
-
-
 # ---------- Knowledge Graph viewer (per file) ----------
 
 @st.dialog("🕸️ Knowledge Graph", width="large")
@@ -534,7 +340,7 @@ def make_answer_stream(stream_iter, status_placeholder, result_box):
                 status_placeholder.markdown("🔎 *Checking a source...*")
                 continue
 
-            if node not in ('chat_node', 'task_passthrough'):
+            if node != 'chat_node':
                 continue
 
             token = chunk.content or ""
@@ -688,26 +494,13 @@ st.markdown(_CITATION_CSS, unsafe_allow_html=True)
 
 sync_pending_approval()
 
-if st.session_state.get('show_save_task_dialog'):
-    save_task_dialog()
-
-if st.session_state.get('show_edit_task_dialog'):
-    edit_task_dialog()
-
-if st.session_state.get('show_task_library'):
-    task_library_dialog()
-
 if st.session_state.get('show_kg_viewer'):
     kg_viewer_dialog()
 
 
-# ---------- Sidebar: header + Task Library + Start Chat ----------
+# ---------- Sidebar: header + Start Chat ----------
 
-title_col, lib_col = st.sidebar.columns([4, 1])
-title_col.title("LangGraph Chatbot")
-if lib_col.button("⋮", key="task_library_btn"):
-    st.session_state['show_task_library'] = True
-    st.rerun()
+st.sidebar.title("LangGraph Chatbot")
 
 if st.sidebar.button("➕ Start Chat", use_container_width=True):
     finalize_active_thread_title()
@@ -716,12 +509,6 @@ if st.sidebar.button("➕ Start Chat", use_container_width=True):
 
 current_title = get_thread_title(st.session_state['thread_id']) or "New conversation"
 st.sidebar.caption(f"📝 {current_title}")
-
-has_assistant_reply = any(m['role'] == 'assistant' for m in st.session_state['message_history'])
-if has_assistant_reply and not st.session_state['pending_approval']:
-    if st.sidebar.button("💾 Save as Task", use_container_width=True):
-        if start_save_task_flow():
-            st.rerun()
 
 
 # ---------- Sidebar: Space (documents + per-file knowledge graph) ----------
@@ -852,9 +639,6 @@ for entry in st.session_state['chat_threads']:
     with row_cols[1]:
         with st.popover("⋮", use_container_width=True):
             st.markdown(f"**{title}**")
-            if st.button("💾 Save as Task", key=f"savetask_{thread_id}", use_container_width=True):
-                if start_save_task_flow(thread_id):
-                    st.rerun()
             if st.button("🗑️ Delete", key=f"delete_{thread_id}", use_container_width=True):
                 delete_thread(thread_id)
                 st.session_state['chat_threads'] = [
@@ -881,9 +665,8 @@ else:
         for message in st.session_state['message_history']:
             render_message_with_citations(message['role'], message['content'])
 
-    all_tasks = list_tasks()
     with st.popover("📎 Upload Files"):
-        tab_device, tab_space, tab_tasks = st.tabs(["💻 From Device", "🗂️ From Space", "🏷️ Tasks"])
+        tab_device, tab_space = st.tabs(["💻 From Device", "🗂️ From Space"])
 
         with tab_device:
             new_files = st.file_uploader(
@@ -910,15 +693,6 @@ else:
                 for doc in space_docs_for_attach:
                     if st.button(f"📄 {doc['filename']}", key=f"attach_space_{doc['filename']}", use_container_width=True):
                         note_file_in_conversation(doc['filename'])
-                        st.rerun()
-
-        with tab_tasks:
-            if not all_tasks:
-                st.caption("No saved tasks yet.")
-            else:
-                for t in all_tasks:
-                    if st.button(f"#{t['name']} — {t['summary']}", key=f"pick_task_{t['name']}", use_container_width=True):
-                        st.session_state['chat_input_box'] = f"#{t['name']} "
                         st.rerun()
 
     if user_input:

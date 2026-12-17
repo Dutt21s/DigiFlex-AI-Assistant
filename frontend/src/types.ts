@@ -60,27 +60,6 @@ export interface DocumentItem {
   rag_chunks: number;
 }
 
-export interface SchemaField {
-  _id: string;
-  name: string;
-  type: "string" | "integer" | "number" | "boolean";
-  description: string;
-}
-
-export interface TaskSchema {
-  is_list: boolean;
-  fields: SchemaField[];
-  extra_fields: SchemaField[];
-}
-
-export interface SavedTask {
-  name: string;
-  summary: string;
-  instructions: string;
-  schema: TaskSchema;
-  created_at: string;
-}
-
 export interface KgInfo {
   html: string;
   node_count: number;

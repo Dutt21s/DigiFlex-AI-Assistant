@@ -27,7 +27,7 @@ os.environ["LANGSMITH_TRACING"] = "false"
 # test_tool_approval swaps stub modules into sys.modules. Import the real
 # app with those set aside, then take the real copies back out so the stub
 # harness still gets its stubs whichever test file is imported first.
-_STUBBED = ["shared_backend", "file_gen_backend", "tasks_backend", "skills_backend", "langgraph_backend"]
+_STUBBED = ["shared_backend", "file_gen_backend", "skills_backend", "langgraph_backend"]
 _saved = {name: sys.modules.pop(name) for name in _STUBBED if name in sys.modules}
 _TMP = tempfile.mkdtemp(prefix="upload-security-test-")
 _CWD = os.getcwd()
