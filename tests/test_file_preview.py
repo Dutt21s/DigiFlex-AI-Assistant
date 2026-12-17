@@ -70,11 +70,51 @@ class PreviewRenderTest(unittest.TestCase):
 
         html = fp.render_preview(path)
         self.assertIn("2 sheets", html)
-        self.assertIn('href="#sheet-0">Scores</a>', html)
-        self.assertIn("<th>Name</th>", html)
-        self.assertIn('<td class="num">95</td>', html)
+        self.assertIn('<a href="#sheet-0">Scores</a>', html)
+        self.assertIn('<a href="#sheet-1">Big</a>', html)
+        self.assertIn("<th>A</th><th>B</th>", html)            # Excel-style column letters
+        self.assertIn('<td class="rowhead">2</td><td>Alice</td>', html)
+        self.assertIn('<td style="text-align:right">95</td>', html)  # numbers align right
         self.assertIn(f"Showing the first {fp.MAX_SHEET_ROWS} rows", html)
         self.assert_safe(html)
+
+    def test_xlsx_formatting(self):
+        import datetime
+        import openpyxl
+        from openpyxl.styles import Alignment, Font, PatternFill
+        wb = openpyxl.Workbook()
+        ws = wb.active
+        ws.merge_cells("A1:C1")
+        ws["A1"] = "Report"
+        ws["A1"].font = Font(bold=True, color="FF1F4E79")
+        ws["A1"].alignment = Alignment(horizontal="center")
+        ws["A2"] = "Header"
+        ws["A2"].fill = PatternFill("solid", fgColor="FF4472C4")
+        ws["A3"], ws["B3"], ws["C3"] = 1234567.5, 0.125, datetime.date(2026, 12, 1)
+        ws["A3"].number_format = '"$"#,##0.00'
+        ws["B3"].number_format = "0.0%"
+        ws.column_dimensions["A"].width = 20
+        path = self.dir / "styled.xlsx"
+        wb.save(path)
+
+        html = fp.render_preview(path)
+        self.assertIn('colspan="3" style="font-weight:700;color:#1F4E79;text-align:center">Report<', html)
+        self.assertNotIn("<td></td><td></td></tr><tr><td class=\"rowhead\">2", html)  # merged cells not repeated
+        self.assertIn("background:#4472C4", html)
+        self.assertIn("$1,234,567.50", html)
+        self.assertIn("12.5%", html)
+        self.assertIn("2026-12-01", html)
+        self.assertIn('<col style="width:150px">', html)       # 20 chars * 7 + 10
+
+    def test_format_value(self):
+        f = fp._format_value
+        self.assertEqual(f(0.5, "0%"), "50%")
+        self.assertEqual(f(1234.5, "#,##0.00"), "1,234.50")
+        self.assertEqual(f(3.14159, "0.00"), "3.14")
+        self.assertEqual(f(99.9, "[$€-x-euro2] #,##0.00"), "€99.90")
+        self.assertEqual(f(True, "General"), "TRUE")
+        self.assertEqual(f(None, "General"), "")
+        self.assertEqual(f(0.1 + 0.2, "General"), "0.3")
 
     def test_pptx(self):
         from pptx import Presentation

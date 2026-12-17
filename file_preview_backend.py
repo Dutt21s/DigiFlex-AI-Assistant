@@ -14,6 +14,7 @@ viewer loads it in a fully sandboxed iframe.
 """
 
 import html
+import re
 import zipfile
 from pathlib import Path
 
@@ -49,12 +50,6 @@ th, td { border: 1px solid #ddd; padding: 5px 8px; text-align: left; vertical-al
 th { background: #f4f4f2; font-weight: 600; }
 .meta { color: #777; font-size: 12px; margin-bottom: 18px; }
 .note { color: #777; font-size: 12px; font-style: italic; }
-.sheet-nav { display: flex; flex-wrap: wrap; gap: 6px; margin-bottom: 14px; }
-.sheet-nav a { border: 1px solid #ddd; border-radius: 6px; padding: 3px 10px; color: #333;
-               text-decoration: none; font-size: 12px; }
-.sheet { overflow-x: auto; margin-bottom: 24px; }
-.sheet td.num { text-align: right; font-variant-numeric: tabular-nums; }
-.rowhead { background: #f8f8f6; color: #999; text-align: right; font-size: 11px; }
 .slide { border: 1px solid #e2e2de; border-radius: 10px; padding: 18px 22px; margin-bottom: 18px;
          box-shadow: 0 1px 4px rgba(0,0,0,.04); }
 .slide-no { color: #999; font-size: 11px; letter-spacing: .05em; text-transform: uppercase; }
@@ -63,11 +58,11 @@ th { background: #f4f4f2; font-weight: 600; }
 """
 
 
-def _page(title: str, body: str, meta: str = "") -> str:
+def _page(title: str, body: str, meta: str = "", extra_css: str = "") -> str:
     meta_html = f'<div class="meta">{_e(meta)}</div>' if meta else ""
     return (
         "<!DOCTYPE html><html><head><meta charset=\"utf-8\">"
-        f"<title>{_e(title)}</title><style>{_CSS}</style></head>"
+        f"<title>{_e(title)}</title><style>{_CSS}{extra_css}</style></head>"
         f"<body>{meta_html}{body}</body></html>"
     )
 
@@ -174,52 +169,193 @@ def render_docx(path: Path) -> str:
 
 
 # ── XLSX ─────────────────────────────────────────────────────────────────────
+# Rendered Excel-like (DFX-70): column letters and row numbers, cell fonts,
+# fills, alignment, merged cells, column widths and common number formats.
+# Sheet tabs switch with CSS :target only — the page stays script-free.
 
-def _cell_html(value) -> str:
-    cls = ' class="num"' if isinstance(value, (int, float)) and not isinstance(value, bool) else ""
-    return f"<td{cls}>{_e(value)}</td>"
+MAX_STYLED_BYTES = 15 * 1024 * 1024  # bigger workbooks use the fast, unstyled read
+
+_XLSX_CSS = """
+body { padding: 0 0 44px; }
+.meta { padding: 14px 16px 0; }
+.sheet-panel { display: none; padding: 12px 16px; overflow: auto; }
+.sheet-panel:target, .sheets:not(:has(.sheet-panel:target)) .sheet-panel:first-child { display: block; }
+table.xl { border-collapse: collapse; table-layout: fixed; width: max-content; font: 13px/1.35 Calibri, Carlito, "Segoe UI", sans-serif; }
+table.xl td, table.xl th { border: 1px solid #e1e1e1; padding: 2px 6px; overflow: hidden; text-overflow: ellipsis;
+                           white-space: nowrap; height: 21px; }
+table.xl th { background: #f3f3f1; color: #777; font-weight: 400; font-size: 11px; text-align: center; position: sticky; top: 0; }
+table.xl th.corner { left: 0; z-index: 2; }
+table.xl td.rowhead { background: #f3f3f1; color: #777; font-size: 11px; text-align: center; position: sticky; left: 0; }
+table.xl td.wrap { white-space: normal; }
+.tabs { position: fixed; left: 0; right: 0; bottom: 0; display: flex; gap: 2px; padding: 6px 10px 0;
+        background: #f3f3f1; border-top: 1px solid #ddd; overflow-x: auto; }
+.tabs a { padding: 6px 14px; font-size: 12px; color: #333; text-decoration: none; border-radius: 6px 6px 0 0;
+          background: #e7e7e4; white-space: nowrap; }
+.tabs a:hover { background: #fff; }
+"""
+
+
+def _rgb(color):
+    """'#RRGGBB' for an explicit ARGB colour, else None (theme/indexed colours are skipped)."""
+    try:
+        if color is not None and color.type == "rgb" and isinstance(color.rgb, str) and len(color.rgb) == 8:
+            if color.rgb[:2] == "00" and color.rgb[2:] == "000000":
+                return None  # openpyxl's "unset" default
+            return "#" + color.rgb[2:]
+    except AttributeError:
+        pass
+    return None
+
+
+def _format_value(value, fmt: str) -> str:
+    """A readable rendering of the common Excel number formats."""
+    import datetime as _dt
+    if value is None:
+        return ""
+    if isinstance(value, bool):
+        return "TRUE" if value else "FALSE"
+    if isinstance(value, _dt.datetime):
+        return value.strftime("%Y-%m-%d %H:%M") if (value.hour or value.minute) else value.strftime("%Y-%m-%d")
+    if isinstance(value, (_dt.date, _dt.time)):
+        return value.isoformat()
+    if isinstance(value, (int, float)):
+        f = (fmt or "General").split(";")[0]
+        # Locale currency like [$€-x-euro2]: take the symbol, then drop all [...] codes.
+        locale_ccy = re.search(r"\[\$([^\-\]]+)", f)
+        f = re.sub(r"\[[^\]]*\]", "", f).strip()
+        decimals = min(sum(1 for ch in f.split(".")[1] if ch in "0#"), 10) if "." in f else 0
+        if "%" in f:
+            return f"{value * 100:,.{decimals}f}%" if "," in f else f"{value * 100:.{decimals}f}%"
+        currency = locale_ccy.group(1) if locale_ccy else next(
+            (c for c in ("$", "€", "£", "₹", "¥") if c in f), "")
+        f = f or "General"
+        if f == "General":
+            text = f"{value:,}" if isinstance(value, int) and abs(value) >= 10000 else (
+                str(value) if isinstance(value, int) else f"{value:.10g}")
+        elif "," in f or currency:
+            text = f"{value:,.{decimals}f}"
+        else:
+            text = f"{value:.{decimals}f}"
+        return f"{currency}{text}" if currency else text
+    return str(value)
+
+
+def _cell_style(cell) -> str:
+    css = []
+    font, fill, align = cell.font, cell.fill, cell.alignment
+    if font is not None:
+        if font.b: css.append("font-weight:700")
+        if font.i: css.append("font-style:italic")
+        if font.u: css.append("text-decoration:underline")
+        if font.strike: css.append("text-decoration:line-through")
+        if font.sz and float(font.sz) != 11: css.append(f"font-size:{float(font.sz) * 1.2:.0f}px")
+        c = _rgb(font.color)
+        if c: css.append(f"color:{c}")
+    if fill is not None and fill.fill_type == "solid":
+        c = _rgb(fill.fgColor)
+        if c: css.append(f"background:{c}")
+    h = getattr(align, "horizontal", None) if align is not None else None
+    if h in ("center", "right", "left", "justify"):
+        css.append(f"text-align:{h}")
+    elif h in (None, "general") and isinstance(cell.value, (int, float)) and not isinstance(cell.value, bool):
+        css.append("text-align:right")
+    v = getattr(align, "vertical", None) if align is not None else None
+    if v in ("top", "center", "bottom"):
+        css.append(f"vertical-align:{'middle' if v == 'center' else v}")
+    return ";".join(css)
+
+
+def _render_sheet_styled(ws) -> tuple[str, bool]:
+    from openpyxl.utils import get_column_letter
+    max_row = min(ws.max_row or 0, MAX_SHEET_ROWS)
+    max_col = min(ws.max_column or 0, MAX_SHEET_COLS)
+    if max_row == 0 or max_col == 0 or (max_row == 1 and max_col == 1 and ws.cell(1, 1).value is None):
+        return '<p class="note">This sheet is empty.</p>', False
+
+    spans, covered = {}, set()
+    for rng in ws.merged_cells.ranges:
+        if rng.min_row > max_row or rng.min_col > max_col:
+            continue
+        spans[(rng.min_row, rng.min_col)] = (min(rng.max_row, max_row) - rng.min_row + 1,
+                                             min(rng.max_col, max_col) - rng.min_col + 1)
+        for r in range(rng.min_row, min(rng.max_row, max_row) + 1):
+            for c in range(rng.min_col, min(rng.max_col, max_col) + 1):
+                if (r, c) != (rng.min_row, rng.min_col):
+                    covered.add((r, c))
+
+    cols = ['<col style="width:42px">']
+    head = ['<th class="corner"></th>']
+    for c in range(1, max_col + 1):
+        letter = get_column_letter(c)
+        width = ws.column_dimensions[letter].width if letter in ws.column_dimensions else None
+        px = int((width or 8.43) * 7 + 10)
+        cols.append(f'<col style="width:{min(px, 600)}px">')
+        head.append(f"<th>{letter}</th>")
+
+    rows = []
+    for r in range(1, max_row + 1):
+        height = ws.row_dimensions[r].height if r in ws.row_dimensions else None
+        tr_style = f' style="height:{int(height * 1.33)}px"' if height else ""
+        cells = [f'<td class="rowhead">{r}</td>']
+        for c in range(1, max_col + 1):
+            if (r, c) in covered:
+                continue
+            cell = ws.cell(r, c)
+            attrs = ""
+            if (r, c) in spans:
+                rs, cs = spans[(r, c)]
+                attrs += (f' rowspan="{rs}"' if rs > 1 else "") + (f' colspan="{cs}"' if cs > 1 else "")
+            wrap = cell.alignment is not None and cell.alignment.wrap_text
+            if wrap:
+                attrs += ' class="wrap"'
+            style = _cell_style(cell)
+            if style:
+                attrs += f' style="{_e(style)}"'
+            cells.append(f"<td{attrs}>{_e(_format_value(cell.value, cell.number_format))}</td>")
+        rows.append(f"<tr{tr_style}>{''.join(cells)}</tr>")
+
+    table = (f'<table class="xl"><colgroup>{"".join(cols)}</colgroup>'
+             f'<thead><tr>{"".join(head)}</tr></thead><tbody>{"".join(rows)}</tbody></table>')
+    return table, (ws.max_row or 0) > MAX_SHEET_ROWS
+
+
+def _render_sheet_plain(ws) -> tuple[str, bool]:
+    """Fast path for very large workbooks (read-only mode has no styles)."""
+    rows = list(ws.iter_rows(max_row=MAX_SHEET_ROWS + 1, max_col=MAX_SHEET_COLS, values_only=True))
+    truncated = len(rows) > MAX_SHEET_ROWS
+    rows = [r for r in rows[:MAX_SHEET_ROWS] if any(v not in (None, "") for v in r)]
+    if not rows:
+        return '<p class="note">This sheet is empty.</p>', False
+    body = "".join("<tr>" + "".join(f"<td>{_e(_format_value(v, 'General'))}</td>" for v in r) + "</tr>" for r in rows)
+    return f'<table class="xl"><tbody>{body}</tbody></table>', truncated
 
 
 def render_xlsx(path: Path) -> str:
     import openpyxl
 
+    styled = path.stat().st_size <= MAX_STYLED_BYTES
     try:
-        wb = openpyxl.load_workbook(str(path), read_only=True, data_only=True)
+        wb = openpyxl.load_workbook(str(path), read_only=not styled, data_only=True)
     except Exception as e:
         raise PreviewError("This spreadsheet could not be read.") from e
 
     try:
         sheets = wb.worksheets
-        out = []
-        if len(sheets) > 1:
-            out.append('<nav class="sheet-nav">' + "".join(
-                f'<a href="#sheet-{i}">{_e(ws.title)}</a>' for i, ws in enumerate(sheets)) + "</nav>")
+        panels, tabs = [], []
         for i, ws in enumerate(sheets):
-            out.append(f'<h2 id="sheet-{i}">{_e(ws.title)}</h2>')
-            rows = list(ws.iter_rows(max_row=MAX_SHEET_ROWS + 1, max_col=MAX_SHEET_COLS, values_only=True))
-            truncated = len(rows) > MAX_SHEET_ROWS
-            rows = rows[:MAX_SHEET_ROWS]
-            # Drop fully empty trailing columns / rows.
-            rows = [r for r in rows if any(v not in (None, "") for v in r)]
-            if not rows:
-                out.append('<p class="note">This sheet is empty.</p>')
-                continue
-            width = max(max((j + 1 for j, v in enumerate(r) if v not in (None, "")), default=0) for r in rows)
-            rows = [list(r[:width]) + [None] * (width - len(r[:width])) for r in rows]
-            head, *body = rows
-            html_rows = ['<div class="sheet"><table><thead><tr><th class="rowhead"></th>'
-                         + "".join(f"<th>{_e(v)}</th>" for v in head) + "</tr></thead><tbody>"]
-            for n, r in enumerate(body, start=2):
-                html_rows.append(f'<tr><td class="rowhead">{n}</td>' + "".join(_cell_html(v) for v in r) + "</tr>")
-            html_rows.append("</tbody></table></div>")
-            out.append("".join(html_rows))
-            if truncated:
-                out.append(f'<p class="note">Showing the first {MAX_SHEET_ROWS} rows. Download the file to see all of it.</p>')
+            table, truncated = (_render_sheet_styled if styled else _render_sheet_plain)(ws)
+            note = (f'<p class="note">Showing the first {MAX_SHEET_ROWS} rows. Download the file to see all of it.</p>'
+                    if truncated else "")
+            panels.append(f'<section class="sheet-panel" id="sheet-{i}">{table}{note}</section>')
+            tabs.append(f'<a href="#sheet-{i}">{_e(ws.title)}</a>')
     finally:
         wb.close()
 
     meta = f"{len(sheets)} sheet{'s' if len(sheets) != 1 else ''}"
-    return _page(path.name, "".join(out), meta)
+    if not styled:
+        meta += " · large file, shown without formatting"
+    body = f'<div class="sheets">{"".join(panels)}</div><nav class="tabs">{"".join(tabs)}</nav>'
+    return _page(path.name, body, meta, extra_css=_XLSX_CSS)
 
 
 # ── PPTX ─────────────────────────────────────────────────────────────────────
