@@ -90,12 +90,6 @@ export const getThreadMessages = (id: string) => req<Message[]>(`/api/threads/${
 export const getThreadActivity = (id: string) => req<import("./types").ThreadActivity>(`/api/threads/${id}/activity`);
 export const finalizeTitle = (id: string) =>
   req<{ title: string | null }>(`/api/threads/${id}/finalize-title`, { method: "POST" });
-export const noteFileInConversation = (id: string, filename: string) =>
-  req<Message>(`/api/threads/${id}/note-file`, {
-    method: "POST",
-    headers: { "Content-Type": "application/json" },
-    body: JSON.stringify({ filename }),
-  });
 
 // ---- Documents / Space ----
 export const getDocuments = () => req<DocumentItem[]>("/api/documents");

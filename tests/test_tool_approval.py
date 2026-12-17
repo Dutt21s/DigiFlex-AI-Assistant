@@ -111,6 +111,8 @@ finally:
     os.chdir(_CWD)
 
 policy.TOOL_POLICY_DB_PATH = os.path.join(_TMP, "policies.db")
+import threads_backend  # noqa: E402
+threads_backend.THREADS_DB_PATH = os.path.join(_TMP, "threads.db")  # never the project's chatbot.db
 
 from langgraph.types import Command  # noqa: E402
 

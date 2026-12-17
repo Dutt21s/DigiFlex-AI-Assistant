@@ -12,6 +12,7 @@ from file_gen_backend import generate_file
 import skills_backend
 import tool_policy_backend
 import context_backend
+import threads_backend
 import attachments
 
 tools = [search_tool, retrieve_documents, generate_file]
@@ -406,26 +407,31 @@ def maybe_generate_title(thread_id: str, force: bool = False) -> Optional[str]:
 
     if title:
         chatbot.update_state(config, {"thread_title": title})
+        threads_backend.set_title(thread_id, title)
     return title
 
 
-def retrieve_all_threads():
-    seen = set()
-    threads = []
+def _backfill_threads() -> None:
+    """Copy chats that predate the threads table into it, once (DFX-13).
+    This is the only place that still reads every checkpoint."""
+    latest = {}
     for cp in checkpointer.list(None):
         tid = cp.config['configurable']['thread_id']
-        if tid in seen:
-            continue
-        seen.add(tid)
-        values = cp.checkpoint.get('channel_values', {})
-        title = (
-            values.get('thread_title')
-            or _fallback_title(values.get('messages', []))
-            or "New conversation"
-        )
-        threads.append({"thread_id": tid, "title": title})
-    return threads
+        ts = cp.checkpoint.get('ts') or ""
+        if tid not in latest or ts > latest[tid][1]:
+            values = cp.checkpoint.get('channel_values', {})
+            title = values.get('thread_title') or _fallback_title(values.get('messages', []))
+            latest[tid] = (title, ts)
+    threads_backend.backfill((tid, title, ts) for tid, (title, ts) in latest.items())
+
+
+def retrieve_all_threads():
+    """Chats for the sidebar, most recent activity first (DFX-13)."""
+    if not threads_backend.is_backfilled():
+        _backfill_threads()
+    return [{"thread_id": t["thread_id"], "title": t["title"]} for t in threads_backend.list_threads()]
 
 
 def delete_thread(thread_id: str):
     checkpointer.delete_thread(thread_id)
+    threads_backend.delete(thread_id)

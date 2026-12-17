@@ -702,5 +702,101 @@ class HtmlSandboxTest(ApiTestBase):
         self.assertEqual(ok.headers.get("access-control-allow-origin"), "http://127.0.0.1:5173")
 
 
+
+class ThreadsListTest(ApiTestBase):
+    """DFX-13: the chat list is a table kept up to date on each turn."""
+
+    def setUp(self):
+        super().setUp()
+        import threads_backend
+        self.tb = threads_backend
+        # This test's own database (another test file may have pointed the
+        # module elsewhere); restored afterwards.
+        self._saved_path = threads_backend.THREADS_DB_PATH
+        threads_backend.THREADS_DB_PATH = os.path.join(self.root, "chatbot.db")
+        self.tb.backfill([])  # a fresh database: nothing to copy in
+
+    def tearDown(self):
+        self.tb.THREADS_DB_PATH = self._saved_path
+        super().tearDown()
+
+    def send(self, thread_id, message="", attachments=()):
+        with mock.patch.object(api, "_stream_graph_events", lambda graph_input, tid: iter(())):
+            r = self.client.post("/api/chat/stream", json={
+                "thread_id": thread_id, "message": message, "attachments": list(attachments)})
+        self.assertEqual(r.status_code, 200, r.text)
+
+    def titles(self):
+        return [t["title"] for t in self.client.get("/api/threads").json()]
+
+    def test_new_chats_appear_and_active_ones_rise(self):
+        self.send("t1", "first chat about budgets")
+        self.send("t2", "second chat")
+        self.assertEqual(self.titles(), ["second chat", "first chat about budgets"])
+        self.send("t1", "a follow-up")  # activity moves it up; its title stays
+        self.assertEqual(self.titles(), ["first chat about budgets", "second chat"])
+
+    def test_long_messages_and_file_only_messages_get_short_titles(self):
+        self.send("t1", "x" * 80)
+        fid = self.upload("claim.txt").json()["file_id"]
+        self.send("t2", "", [{"file_id": fid}])
+        self.assertEqual(self.titles(), ["claim.txt", "x" * 40 + "…"])
+
+    def test_generated_title_replaces_the_first_message(self):
+        self.send("t1", "hello there")
+        self.tb.set_title("t1", "Budget planning")
+        self.assertEqual(self.titles(), ["Budget planning"])
+        self.send("t1", "more")  # later activity keeps the generated title
+        self.assertEqual(self.titles(), ["Budget planning"])
+
+    def test_delete_removes_the_chat(self):
+        self.send("t1", "keep")
+        self.send("t2", "remove me")
+        self.assertEqual(self.client.delete("/api/threads/t2").status_code, 200)
+        self.assertEqual(self.titles(), ["keep"])
+
+    def test_order_and_titles_survive_a_restart(self):
+        self.send("t1", "older")
+        self.send("t2", "newer")
+        # A fresh copy of the module, as after a restart, reads the same table.
+        import importlib.util
+        spec = importlib.util.spec_from_file_location("threads_backend_restarted", os.path.join(ROOT, "threads_backend.py"))
+        fresh = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(fresh)
+        fresh.THREADS_DB_PATH = self.tb.THREADS_DB_PATH
+        self.assertEqual([t["title"] for t in fresh.list_threads()], ["newer", "older"])
+
+    def test_chats_from_before_the_table_are_copied_in_once(self):
+        import sqlite3
+        conn = sqlite3.connect(self.tb.THREADS_DB_PATH)
+        conn.execute("DELETE FROM threads_meta")
+        conn.commit()
+        conn.close()
+        from langchain_core.messages import HumanMessage
+        cfg = {"configurable": {"thread_id": "old-thread"}}
+        api.chatbot.update_state(cfg, {"messages": [HumanMessage(content="an old question from last week")]})
+        with mock.patch.object(api, "retrieve_all_threads", wraps=api.retrieve_all_threads):
+            self.assertIn("an old question from last week", self.titles())
+        self.assertTrue(self.tb.is_backfilled())
+        import langgraph_backend
+        with mock.patch.object(langgraph_backend.checkpointer, "list", side_effect=AssertionError("scanned again")):
+            self.assertIn("an old question from last week", self.titles())  # no second scan
+
+    def test_list_is_fast_with_1000_chats(self):
+        import time
+        self.tb.backfill((f"t{i}", f"Chat {i}", f"2026-01-01T00:{i // 60:02d}:{i % 60:02d}+00:00") for i in range(1000))
+        self.client.get("/api/threads")  # warm up
+        start = time.perf_counter()
+        r = self.client.get("/api/threads")
+        elapsed_ms = (time.perf_counter() - start) * 1000
+        self.assertEqual(len(r.json()), 1000)
+        self.assertEqual(r.json()[0]["title"], "Chat 999")  # newest activity first
+        self.assertLess(elapsed_ms, 100, f"/api/threads took {elapsed_ms:.1f} ms")
+
+    def test_note_file_endpoint_is_gone(self):
+        r = self.client.post("/api/threads/t1/note-file", json={"filename": "a.txt"})
+        self.assertIn(r.status_code, (404, 405))
+
+
 if __name__ == "__main__":
     unittest.main()
