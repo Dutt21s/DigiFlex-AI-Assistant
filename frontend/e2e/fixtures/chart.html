@@ -1,0 +1,9 @@
+<!doctype html>
+<html><head><meta charset="utf-8"><title>Chart</title>
+<script src="https://cdn.jsdelivr.net/npm/chart.js@4"></script>
+<style>body { font-family: sans-serif; }</style></head>
+<body><canvas id="c" width="200" height="100"></canvas><p id="status">loading</p>
+<script>
+  new Chart(document.getElementById("c"), { type: "bar", data: { labels: ["Q1", "Q2"], datasets: [{ data: [3, 5] }] } });
+  document.getElementById("status").textContent = "chart rendered";
+</script></body></html>

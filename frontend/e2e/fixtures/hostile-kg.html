@@ -1,0 +1,11 @@
+<!doctype html>
+<html><head><meta charset="utf-8"></head><body>
+<div id="graph">graph</div><pre id="out"></pre>
+<script>
+  // A stored graph page whose data broke out of its script (DFX-12).
+  const log = (k, v) => (document.getElementById("out").textContent += k + "=" + v + "\n");
+  try { parent.document.title = "pwned"; log("parent", "changed"); } catch (e) { log("parent", "blocked"); }
+  try { log("localStorage", localStorage.getItem("secret") ?? "none"); } catch (e) { log("localStorage", "blocked"); }
+  fetch("/api/threads").then((r) => r.text()).then((t) => log("fetch", t)).catch(() => log("fetch", "blocked"));
+  log("scripts", "ran");
+</script></body></html>

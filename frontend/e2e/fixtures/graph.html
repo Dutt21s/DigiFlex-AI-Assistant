@@ -1,0 +1,125 @@
+<!DOCTYPE html>
+<html>
+<head>
+<meta charset="utf-8">
+<script src="/api/vendor/vis-network-9.1.2.min.js"></script>
+<style>
+  html, body { margin:0; padding:0; background:#0e1117; font-family: -apple-system, Arial, sans-serif; }
+  #controls {
+    position:absolute; top:12px; left:12px; z-index:10;
+    background:#1c1f26; padding:8px 14px; border-radius:8px;
+    border:1px solid #333; color:#e6e6e6; font-size:13px;
+  }
+  #controls select {
+    background:#0e1117; color:#fff; border:1px solid #444;
+    padding:4px 8px; border-radius:4px; margin-left:6px; font-size:13px;
+  }
+  #legend {
+    position:absolute; top:12px; right:12px; z-index:10;
+    background:#1c1f26; padding:10px 14px; border-radius:8px;
+    border:1px solid #333; color:#e6e6e6; font-size:12px; max-width:220px;
+  }
+  #legend .item { margin:3px 0; }
+  #legend .dot { display:inline-block; width:10px; height:10px; border-radius:50%; margin-right:6px; }
+  #network { width:100%; height:650px; }
+</style>
+</head>
+<body>
+<div id="controls">
+  <label>Layout:</label>
+  <select id="layoutSelect">
+    <option value="force1">Force-based layout 1</option>
+    <option value="force2">Force-based layout 2</option>
+    <option value="hierarchical">Hierarchical layout</option>
+    <option value="circular">Circular layout</option>
+    <option value="grid">Grid layout</option>
+  </select>
+</div>
+<div id="legend"><div class="item"><span class="dot" style="background:#4C9AFF"></span>&lt;img src=x onerror=alert(1)&gt;</div><div class="item"><span class="dot" style="background:#F87171"></span>Person</div></div>
+<div id="network"></div>
+<script>
+  const nodesData = new vis.DataSet([{"id": "\u003c/script\u003e\u003cscript\u003eparent.document.title='pwned'\u003c/script\u003e", "label": "\u003c/script\u003e\u003cscript\u003eparent.document.title='pwned'\u003c/script\u003e", "title": "\u003cimg src=x onerror=alert(1)\u003e", "color": "#4C9AFF", "size": 18}, {"id": "Jane Doe", "label": "Jane Doe", "title": "Person", "color": "#F87171", "size": 18}]);
+  const edgesData = new vis.DataSet([{"from": "\u003c/script\u003e\u003cscript\u003eparent.document.title='pwned'\u003c/script\u003e", "to": "Jane Doe", "label": "KNOWS"}]);
+  const container = document.getElementById('network');
+  const data = { nodes: nodesData, edges: edgesData };
+
+  const baseNodes = {shape:'dot', borderWidth:2, font:{size:16,color:'#ffffff',strokeWidth:3,strokeColor:'#0e1117'}};
+  const baseEdges = {
+    arrows:{to:{enabled:true,scaleFactor:0.6}},
+    color:{color:'#7c8494',highlight:'#ffffff'},
+    smooth:{type:'continuous'},
+    font:{size:11,color:'#c9ccd1',strokeWidth:0,align:'middle',background:'rgba(14,17,23,0.75)'}
+  };
+  const baseInteraction = {hover:true, navigationButtons:true, keyboard:true};
+
+  const layouts = {
+    force1: {
+      nodes: baseNodes, edges: baseEdges, interaction: baseInteraction,
+      physics:{solver:'forceAtlas2Based', forceAtlas2Based:{gravitationalConstant:-80,springLength:160,springConstant:0.06,avoidOverlap:0.6}, stabilization:{enabled:true,iterations:400,fit:true}},
+      layout:{hierarchical:{enabled:false}}
+    },
+    force2: {
+      nodes: baseNodes, edges: baseEdges, interaction: baseInteraction,
+      physics:{solver:'barnesHut', barnesHut:{gravitationalConstant:-20000,springLength:200,springConstant:0.04,avoidOverlap:0.3}, stabilization:{enabled:true,iterations:300,fit:true}},
+      layout:{hierarchical:{enabled:false}}
+    },
+    hierarchical: {
+      nodes: baseNodes, edges: baseEdges, interaction: baseInteraction,
+      physics:{enabled:false},
+      layout:{hierarchical:{enabled:true,direction:'UD',sortMethod:'hubsize',nodeSpacing:150,levelSeparation:150}}
+    },
+    circular: {
+      nodes: baseNodes, edges: baseEdges, interaction: baseInteraction,
+      physics:{enabled:false}, layout:{hierarchical:{enabled:false}}
+    },
+    grid: {
+      nodes: baseNodes, edges: baseEdges, interaction: baseInteraction,
+      physics:{enabled:false}, layout:{hierarchical:{enabled:false}}
+    }
+  };
+
+  function clearFixed() {
+    const ids = nodesData.getIds();
+    nodesData.update(ids.map(id => ({id, fixed:{x:false,y:false}})));
+  }
+
+  function applyCircularPositions() {
+    const ids = nodesData.getIds();
+    const n = ids.length;
+    const radius = Math.max(200, n * 22);
+    nodesData.update(ids.map((id, i) => {
+      const angle = (2*Math.PI*i)/n;
+      return {id, x: radius*Math.cos(angle), y: radius*Math.sin(angle), fixed:{x:true,y:true}};
+    }));
+  }
+
+  function applyGridPositions() {
+    const ids = nodesData.getIds();
+    const cols = Math.ceil(Math.sqrt(ids.length));
+    const spacing = 170;
+    nodesData.update(ids.map((id, i) => {
+      const row = Math.floor(i/cols);
+      const col = i % cols;
+      return {id, x: col*spacing, y: row*spacing, fixed:{x:true,y:true}};
+    }));
+  }
+
+  const network = new vis.Network(container, data, layouts.force1);
+
+  document.getElementById('layoutSelect').addEventListener('change', function(e) {
+    const val = e.target.value;
+    clearFixed();
+    if (val === 'circular') {
+      applyCircularPositions();
+      network.setOptions(layouts.circular);
+    } else if (val === 'grid') {
+      applyGridPositions();
+      network.setOptions(layouts.grid);
+    } else {
+      network.setOptions(layouts[val]);
+      if (val === 'force1' || val === 'force2') { network.stabilize(400); }
+    }
+  });
+</script>
+</body>
+</html>

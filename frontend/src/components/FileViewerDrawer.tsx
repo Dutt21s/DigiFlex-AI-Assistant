@@ -216,6 +216,7 @@ export function FileViewerDrawer({ url, filename, onClose, extractedText = false
           {mode === "pdf" && (
             // Not sandboxed: Chrome refuses to show PDFs in sandboxed frames.
             // Its PDF viewer runs isolated from the page anyway.
+            // frame-guard: unsandboxed-pdf
             <iframe className="fv-iframe" src={inlineUrl(url)} title={filename} />
           )}
           {mode === "html" && (

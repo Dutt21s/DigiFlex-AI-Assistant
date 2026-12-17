@@ -1,3 +1,4 @@
+import html as _html
 import os
 import re
 import uuid
@@ -60,7 +61,7 @@ _HTML_TEMPLATE = """<!DOCTYPE html>
 <html>
 <head>
 <meta charset="utf-8">
-<script src="https://unpkg.com/vis-network@9/standalone/umd/vis-network.min.js"></script>
+<script src="__VIS_NETWORK_URL__"></script>
 <style>
   html, body { margin:0; padding:0; background:#0e1117; font-family: -apple-system, Arial, sans-serif; }
   #controls {
@@ -341,6 +342,21 @@ def _semantic_dedup(graph_documents):
     return _apply_id_mapping(graph_documents, mapping)
 
 
+# vis-network is served by the app itself, pinned (DFX-12): no CDN, no
+# unpinned "@9". Graphs saved before carry the old CDN tag; it is rewritten
+# when they are read (see get_kg_for_file).
+VIS_NETWORK_URL = "/api/vendor/vis-network-9.1.2.min.js"
+_OLD_VIS_TAG = '<script src="https://unpkg.com/vis-network@9/standalone/umd/vis-network.min.js"></script>'
+
+
+def _script_json(obj) -> str:
+    """JSON that is safe inside a <script> block: entity names come from the
+    model's reading of uploaded documents, so "</script>" or "<!--" in a
+    name must not end the script (DFX-12)."""
+    return (json.dumps(obj).replace("<", "\\u003c").replace(">", "\\u003e")
+            .replace("&", "\\u0026").replace("\u2028", "\\u2028").replace("\u2029", "\\u2029"))
+
+
 def _graph_documents_to_html(graph_documents):
     degree = {}
     for gd in graph_documents:
@@ -372,14 +388,16 @@ def _graph_documents_to_html(graph_documents):
             edges.append({"from": rel.source.id, "to": rel.target.id, "label": rel.type})
 
     legend_html = "".join(
-        f'<div class="item"><span class="dot" style="background:{color}"></span>{etype}</div>'
+        f'<div class="item"><span class="dot" style="background:{_html.escape(color)}"></span>'
+        f'{_html.escape(str(etype))}</div>'
         for etype, color in color_map.items()
     )
 
     return (
         _HTML_TEMPLATE
-        .replace("__NODES_JSON__", json.dumps(list(nodes.values())))
-        .replace("__EDGES_JSON__", json.dumps(edges))
+        .replace("__VIS_NETWORK_URL__", VIS_NETWORK_URL)
+        .replace("__NODES_JSON__", _script_json(list(nodes.values())))
+        .replace("__EDGES_JSON__", _script_json(edges))
         .replace("__LEGEND_HTML__", legend_html)
     )
 
@@ -484,7 +502,12 @@ def get_kg_for_file(filename: str):
         "d.rel_count AS rel_count, d.built_at AS built_at",
         params={"filename": filename},
     )
-    return result[0] if result else None
+    if not result:
+        return None
+    row = dict(result[0])
+    if row.get("html"):
+        row["html"] = row["html"].replace(_OLD_VIS_TAG, f'<script src="{VIS_NETWORK_URL}"></script>')
+    return row
 
 
 def list_kg_filenames() -> set:

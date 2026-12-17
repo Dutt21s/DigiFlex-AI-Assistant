@@ -606,5 +606,101 @@ class SpaceRegistryTest(ApiTestBase):
         self.assertEqual(again["filename"], "legacy.txt")
 
 
+
+class HtmlSandboxTest(ApiTestBase):
+    """DFX-12: generated HTML and knowledge-graph pages can't act as the app."""
+
+    HOSTILE_NAME = "</script><script>document.title='pwned'</script>"
+    HOSTILE_TYPE = "<img src=x onerror=alert(1)>"
+
+    def _graph_html(self):
+        from types import SimpleNamespace as NS
+        import kg_backend
+        a = NS(id=self.HOSTILE_NAME, type=self.HOSTILE_TYPE)
+        b = NS(id="Safe <b>name</b> & co", type="Person")
+        gd = NS(nodes=[a, b], relationships=[NS(source=a, target=b, type="KNOWS </script>")])
+        return kg_backend._graph_documents_to_html([gd])
+
+    def test_graph_html_escapes_names_and_types(self):
+        html = self._graph_html()
+        # Exactly the template's own script blocks close; data can't end them.
+        self.assertEqual(html.count("</script>"), html.count("<script"))
+        self.assertNotIn("<script>document.title", html)
+        self.assertNotIn("<img src=x", html)
+        self.assertIn("&lt;img src=x onerror=alert(1)&gt;", html)  # legend shows it as text
+        self.assertIn("\\u003c/script\\u003e", html)  # JSON keeps the name, escaped
+        # Pinned, self-hosted vis-network; no CDN.
+        self.assertIn('<script src="/api/vendor/vis-network-9.1.2.min.js"></script>', html)
+        self.assertNotIn("unpkg.com", html)
+
+    def test_graph_json_still_round_trips(self):
+        import json, re
+        html = self._graph_html()
+        nodes = json.loads(re.search(r"new vis\.DataSet\((\[.*?\])\);", html, re.S).group(1))
+        self.assertIn(self.HOSTILE_NAME, {n["id"] for n in nodes})
+
+    def test_stored_graphs_get_the_pinned_script(self):
+        import kg_backend
+        old = '<html>' + kg_backend._OLD_VIS_TAG + '</html>'
+        fake = mock.Mock()
+        fake.query.return_value = [{"html": old, "node_count": 1, "rel_count": 0, "built_at": "x"}]
+        with mock.patch.object(kg_backend, "_get_graph", return_value=fake), \
+                mock.patch.object(kg_backend, "_verify_graph_reachable"):
+            row = kg_backend.get_kg_for_file("a.txt")
+        self.assertEqual(row["html"], '<html><script src="/api/vendor/vis-network-9.1.2.min.js"></script></html>')
+
+    def test_browser_graph_fixture_is_current(self):
+        from types import SimpleNamespace as NS
+        import kg_backend
+        a = NS(id="</script><script>parent.document.title='pwned'</script>", type="<img src=x onerror=alert(1)>")
+        b = NS(id="Jane Doe", type="Person")
+        html = kg_backend._graph_documents_to_html([NS(nodes=[a, b], relationships=[NS(source=a, target=b, type="KNOWS")])])
+        with open(os.path.join(ROOT, "frontend", "e2e", "fixtures", "graph.html")) as f:
+            self.assertEqual(f.read(), html, "regenerate frontend/e2e/fixtures/graph.html")
+
+    def test_vendor_script_is_served_pinned(self):
+        r = self.client.get("/api/vendor/vis-network-9.1.2.min.js")
+        self.assertEqual(r.status_code, 200)
+        self.assertTrue(r.headers["content-type"].startswith("application/javascript"))
+        self.assertEqual(r.headers["x-content-type-options"], "nosniff")
+        self.assertIn("@version 9.1.2", r.text[:400])
+
+    def _generated(self, name, body):
+        with open(os.path.join(GENERATED_DIR, name), "w") as f:
+            f.write(body)
+
+    def test_generated_html_is_sandboxed_inline_and_as_download(self):
+        self._generated("x.html", "<script>fetch('/api/threads')</script>")
+        for url in ("/api/generated/x.html?inline=1", "/api/generated/x.html"):
+            r = self.client.get(url)
+            csp = r.headers["content-security-policy"]
+            self.assertTrue(csp.startswith("sandbox allow-scripts;"), url)
+            self.assertNotIn("allow-same-origin", csp)
+            for directive in ("connect-src 'none'", "form-action 'none'", "base-uri 'none'", "default-src 'none'"):
+                self.assertIn(directive, csp, url)
+            self.assertEqual(r.headers["x-content-type-options"], "nosniff", url)
+
+    def test_browser_test_fixture_matches_the_real_policy(self):
+        fixture = os.path.join(ROOT, "frontend", "e2e", "fixtures", "generated-html-csp.txt")
+        with open(fixture) as f:
+            self.assertEqual(f.read().strip(), api.GENERATED_HTML_CSP)
+
+    def test_every_download_is_nosniff(self):
+        self._generated("report.txt", "hello")
+        fid = self.upload("notes.txt").json()["file_id"]
+        for url in ("/api/generated/report.txt", "/api/generated/report.txt?inline=1",
+                    f"/api/files/{fid}", f"/api/files/{fid}?inline=1", "/api/documents/notes.txt/download"):
+            self.assertEqual(self.client.get(url).headers.get("x-content-type-options"), "nosniff", url)
+
+    def test_cors_only_trusts_the_app(self):
+        for origin in ("null", "https://evil.example"):
+            r = self.client.get("/api/threads", headers={"Origin": origin})
+            self.assertNotIn("access-control-allow-origin", r.headers, origin)
+            pre = self.client.options("/api/documents", headers={"Origin": origin, "Access-Control-Request-Method": "POST"})
+            self.assertNotIn("access-control-allow-origin", pre.headers, origin)
+        ok = self.client.get("/api/threads", headers={"Origin": "http://127.0.0.1:5173"})
+        self.assertEqual(ok.headers.get("access-control-allow-origin"), "http://127.0.0.1:5173")
+
+
 if __name__ == "__main__":
     unittest.main()

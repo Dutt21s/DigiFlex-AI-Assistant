@@ -501,22 +501,28 @@ def documents_download(filename: str):
     path = get_document_path(filename)
     if path is None:
         raise HTTPException(404, "File not found")
-    return FileResponse(path, filename=filename)
+    return FileResponse(path, filename=filename, headers=_NOSNIFF)
 
+
+_NOSNIFF = {"X-Content-Type-Options": "nosniff"}
+
+# Generated HTML may run its own scripts (charts etc.), but the `sandbox`
+# directive gives it an opaque origin and connect-src/form-action 'none' cut
+# it off from the network and the API, also when opened directly (DFX-12).
+# frontend/e2e/fixtures/generated-html-csp.txt must match (tests check it).
+GENERATED_HTML_CSP = (
+    "sandbox allow-scripts; default-src 'none'; "
+    "script-src 'unsafe-inline' https://cdn.jsdelivr.net https://cdnjs.cloudflare.com https://unpkg.com; "
+    "style-src 'unsafe-inline' https:; img-src data: blob: https:; font-src data: https:; "
+    "connect-src 'none'; form-action 'none'; base-uri 'none'"
+)
 
 # Types the file viewer may load inline (?inline=1), with the headers each is
 # served under (DFX-72). Everything else is always an attachment.
 _INLINE_TYPES = {
     ".pdf": ("application/pdf", {}),
     ".txt": ("text/plain; charset=utf-8", {"Content-Security-Policy": "sandbox; default-src 'none'"}),
-    # Generated pages keep their own scripts (charts etc.), but `sandbox
-    # allow-scripts` gives them an opaque origin and connect-src/form-action
-    # 'none' cut them off from the network and the API (plan in DFX-12).
-    ".html": ("text/html; charset=utf-8", {"Content-Security-Policy": (
-        "sandbox allow-scripts; default-src 'none'; "
-        "script-src 'unsafe-inline' https://cdn.jsdelivr.net https://cdnjs.cloudflare.com https://unpkg.com; "
-        "style-src 'unsafe-inline' https:; img-src data: blob: https:; font-src data: https:; "
-        "connect-src 'none'; form-action 'none'; base-uri 'none'")}),
+    ".html": ("text/html; charset=utf-8", {"Content-Security-Policy": GENERATED_HTML_CSP}),
 }
 
 
@@ -532,8 +538,21 @@ def generated_download(filename: str, inline: bool = False):
     if inline_type:
         media_type, extra = inline_type
         return FileResponse(path, filename=path.name, media_type=media_type, content_disposition_type="inline",
-                            headers={"X-Content-Type-Options": "nosniff", **extra})
-    return FileResponse(path, filename=path.name)
+                            headers={**_NOSNIFF, **extra})
+    # Downloads: HTML still carries its sandbox CSP in case a browser shows it.
+    extra = {"Content-Security-Policy": GENERATED_HTML_CSP} if path.suffix.lower() == ".html" else {}
+    return FileResponse(path, filename=path.name, headers={**_NOSNIFF, **extra})
+
+
+# Pinned vis-network for knowledge-graph pages (DFX-12): served by the app,
+# not an unpinned CDN. Static, so it can be cached for good.
+_VIS_NETWORK_JS = os.path.join(os.path.dirname(os.path.abspath(__file__)), "lib", "vis-9.1.2", "vis-network.min.js")
+
+
+@app.get("/api/vendor/vis-network-9.1.2.min.js")
+def vendor_vis_network():
+    return FileResponse(_VIS_NETWORK_JS, media_type="application/javascript",
+                        headers={**_NOSNIFF, "Cache-Control": "public, max-age=31536000, immutable"})
 
 
 @app.get("/api/generated/{filename}/preview")
@@ -587,8 +606,8 @@ def files_get(file_id: str, inline: bool = False):
     if inline_type:
         media_type, extra = inline_type
         return FileResponse(path, filename=name, media_type=media_type, content_disposition_type="inline",
-                            headers={"X-Content-Type-Options": "nosniff", **extra})
-    return FileResponse(path, filename=name)
+                            headers={**_NOSNIFF, **extra})
+    return FileResponse(path, filename=name, headers=_NOSNIFF)
 
 
 @app.get("/api/files/{file_id}/preview")
