@@ -17,9 +17,9 @@ import re
 import threading
 from typing import Any, Optional
 
-from fastapi import FastAPI, File, HTTPException, UploadFile
+from fastapi import FastAPI, File, HTTPException, Request, UploadFile
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import FileResponse, StreamingResponse
+from fastapi.responses import FileResponse, JSONResponse, StreamingResponse
 from fastapi.staticfiles import StaticFiles
 from langchain_core.messages import AIMessage, HumanMessage, ToolMessage
 from langgraph.types import Command
@@ -27,11 +27,15 @@ from pydantic import BaseModel, ValidationError
 
 from langgraph_backend import chatbot, delete_thread, maybe_generate_title, retrieve_all_threads
 from documents_backend import (
+    audit_stored_paths,
     clear_all_documents,
-    list_documents,
+    get_document_path,
     remove_document,
+    list_documents,
+    store_upload,
     upload_and_register,
 )
+from safe_paths import UploadTooLarge, max_upload_bytes, resolve_inside
 from tasks_backend import (
     delete_task,
     distill_task_instructions,
@@ -406,30 +410,65 @@ def documents_list():
     return list_documents()
 
 
+# Multipart framing adds a little to the body beyond the file itself.
+_MULTIPART_SLACK = 64 * 1024
+
+
+def _too_large_detail() -> str:
+    return f"The file is larger than the {max_upload_bytes() // (1024 * 1024)} MB upload limit."
+
+
+@app.middleware("http")
+async def limit_upload_size(request: Request, call_next):
+    """Reject an oversized upload from its Content-Length before the body is
+    read (DFX-11). documents_upload also counts bytes as it saves, for
+    bodies sent without a Content-Length."""
+    if request.method == "POST" and request.url.path == "/api/documents":
+        length = request.headers.get("content-length")
+        if length and length.isdigit() and int(length) > max_upload_bytes() + _MULTIPART_SLACK:
+            return JSONResponse({"detail": _too_large_detail()}, status_code=413)
+    return await call_next(request)
+
+
+# Log any registry row a pre-DFX-11 traversal upload may have left behind.
+audit_stored_paths()
+
+
 @app.post("/api/documents")
-async def documents_upload(file: UploadFile = File(...)):
-    content = await file.read()
+def documents_upload(file: UploadFile = File(...)):
+    # The client's file name is only a display name: it is sanitised and
+    # type-checked before anything is written, and the file is stored under
+    # a generated name inside UPLOAD_DIR (DFX-11).
     try:
-        num_chunks = upload_and_register(file.filename, content)
-    except Exception as e:
+        display_name, path = store_upload(file.filename or "", file.file)
+    except UploadTooLarge:
+        raise HTTPException(413, _too_large_detail())
+    except ValueError as e:
         raise HTTPException(400, str(e))
-    return {"filename": file.filename, "rag_chunks": num_chunks}
+    try:
+        name, num_chunks = upload_and_register(display_name, path)
+    except Exception as e:
+        raise HTTPException(400, f"Couldn't read '{display_name}': {e}")
+    return {"filename": name, "rag_chunks": num_chunks}
 
 
 @app.get("/api/documents/{filename}/download")
 def documents_download(filename: str):
-    doc = next((d for d in list_documents() if d["filename"] == filename), None)
-    if not doc or not os.path.exists(doc["file_path"]):
+    path = get_document_path(filename)
+    if path is None:
         raise HTTPException(404, "File not found")
-    return FileResponse(doc["file_path"], filename=filename)
+    return FileResponse(path, filename=filename)
 
 
 @app.get("/api/generated/{filename}")
 def generated_download(filename: str):
-    path = os.path.join(GENERATED_DIR, filename)
-    if not os.path.exists(path):
+    try:
+        path = resolve_inside(GENERATED_DIR, filename)
+    except FileNotFoundError:
         raise HTTPException(404, "Generated file not found")
-    return FileResponse(path, filename=filename)
+    if not path.is_file():
+        raise HTTPException(404, "Generated file not found")
+    return FileResponse(path, filename=path.name)
 
 
 @app.delete("/api/documents/{filename}")
@@ -474,6 +513,8 @@ def kg_delete(filename: str):
 def kg_build(filename: str):
     """Runs the (blocking, potentially slow — many chunks, one LLM call
     each) build in a background thread and streams progress over SSE."""
+    if get_document_path(filename) is None:
+        raise HTTPException(404, "File not found in Space")
     q: "queue.Queue" = queue.Queue()
 
     def worker():

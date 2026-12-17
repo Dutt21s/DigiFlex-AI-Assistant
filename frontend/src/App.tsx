@@ -216,16 +216,19 @@ function AppInner() {
   // ---- Space / documents ----
   async function uploadFiles(files: FileList) {
     setWorkspaceError("");
-    const fileArray = Array.from(files);
-    setInput((prev) => {
-      const tags = fileArray.map((f) => `[File: ${f.name}]`).join(" ");
-      return prev.trim() ? `${prev.trim()} ${tags}` : tags;
-    });
+    // Tag each file with the name the server saved it under: it may differ
+    // from the local name (cleaned, or "report (2).pdf" for a repeat).
+    const saved: string[] = [];
     try {
-      for (const file of fileArray) await api.uploadDocument(file);
-      await refreshDocuments();
+      for (const file of Array.from(files)) saved.push((await api.uploadDocument(file)).filename);
     } catch (error) {
       setWorkspaceError(error instanceof Error ? error.message : "The file could not be uploaded.");
+    } finally {
+      if (saved.length) {
+        const tags = saved.map((name) => `[File: ${name}]`).join(" ");
+        setInput((prev) => (prev.trim() ? `${prev.trim()} ${tags}` : tags));
+      }
+      await refreshDocuments();
     }
   }
 

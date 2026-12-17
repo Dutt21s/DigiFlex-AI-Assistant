@@ -385,7 +385,12 @@ def _graph_documents_to_html(graph_documents):
 
 
 def build_knowledge_graph_for_file(filename: str, progress_callback=None) -> dict:
-    file_path = os.path.join(UPLOAD_DIR, filename)
+    # Look the stored path up in the Space registry instead of building it
+    # from the route's file name (DFX-11).
+    from documents_backend import get_document_path
+    file_path = get_document_path(filename)
+    if file_path is None:
+        raise FileNotFoundError(f"'{filename}' was not found in Space.")
     ext = pathlib.Path(filename).suffix.lower()
     loader_fn = LOADER_MAP.get(ext)
     if loader_fn is None:
@@ -395,6 +400,8 @@ def build_knowledge_graph_for_file(filename: str, progress_callback=None) -> dic
     _verify_graph_reachable(graph)
 
     raw_docs = loader_fn(file_path)
+    for d in raw_docs:
+        d.metadata["source"] = filename
     chunks = _kg_splitter.split_documents(raw_docs)[:MAX_KG_CHUNKS]
     if not chunks:
         return {"chunks_processed": 0, "chunks_failed": 0, "nodes": 0, "relationships": 0,

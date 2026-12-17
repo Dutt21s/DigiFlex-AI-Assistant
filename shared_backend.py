@@ -86,6 +86,11 @@ def _load_excel(path: str) -> list[Document]:
     return docs
 
 
+def _load_csv(path: str) -> list[Document]:
+    df = pd.read_csv(path)
+    return [Document(page_content=df.to_string(index=False), metadata={"source": os.path.basename(path)})]
+
+
 def _load_pptx(path: str) -> list[Document]:
     prs = Presentation(path)
     docs = []
@@ -115,6 +120,7 @@ LOADER_MAP = {
     ".md": _load_txt,
     ".xlsx": _load_excel,
     ".xls": _load_excel,
+    ".csv": _load_csv,
     ".pptx": _load_pptx,
     ".png": _load_image,
     ".jpg": _load_image,
@@ -122,7 +128,9 @@ LOADER_MAP = {
 }
 
 
-def ingest_file(file_path: str) -> int:
+def ingest_file(file_path: str, source_name: str | None = None) -> int:
+    """Index a stored file for RAG. `source_name` is the name citations show
+    (files are stored under generated names since DFX-11)."""
     global vectorstore
     ext = Path(file_path).suffix.lower()
     loader_fn = LOADER_MAP.get(ext)
@@ -132,6 +140,9 @@ def ingest_file(file_path: str) -> int:
     raw_docs = loader_fn(file_path)
     if not raw_docs:
         return 0
+    source = source_name or os.path.basename(file_path)
+    for d in raw_docs:
+        d.metadata["source"] = source
 
     chunks = text_splitter.split_documents(raw_docs)
     if not chunks:
@@ -218,8 +229,12 @@ _DATA_ANALYSIS_EXTS = {".csv", ".xlsx", ".xls"}
 
 
 def _read_dataframe(filename: str) -> pd.DataFrame:
-    path = os.path.join(UPLOAD_DIR, filename)
-    if not os.path.exists(path):
+    # Look the stored path up in the Space registry — never join a
+    # model-chosen name onto UPLOAD_DIR (DFX-11: prompt injection could
+    # otherwise read any CSV/Excel file on disk).
+    from documents_backend import get_document_path
+    path = get_document_path(filename)
+    if path is None:
         raise FileNotFoundError(f"'{filename}' was not found in Space.")
     ext = Path(filename).suffix.lower()
     if ext == ".csv":

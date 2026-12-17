@@ -1,0 +1,324 @@
+"""
+Upload / download path safety (DFX-11).
+
+Drives the real FastAPI app with TestClient inside a temporary working
+folder: uploaded_docs/, generated_files/, chatbot.db and faiss_index/ are
+all relative paths, so nothing here touches the project's real files. The
+real embeddings model is used for indexing (cached locally, no network).
+
+    .venv/bin/python -m unittest discover -s tests -v
+"""
+import hashlib
+import io
+import os
+import sqlite3
+import sys
+import tempfile
+import unittest
+from unittest import mock
+
+ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+sys.path.insert(0, ROOT)
+
+# No LangSmith tracing from tests (load_dotenv won't override these).
+os.environ["LANGCHAIN_TRACING_V2"] = "false"
+os.environ["LANGSMITH_TRACING"] = "false"
+
+# test_tool_approval swaps stub modules into sys.modules. Import the real
+# app with those set aside, then take the real copies back out so the stub
+# harness still gets its stubs whichever test file is imported first.
+_STUBBED = ["shared_backend", "file_gen_backend", "tasks_backend", "skills_backend", "langgraph_backend"]
+_saved = {name: sys.modules.pop(name) for name in _STUBBED if name in sys.modules}
+_TMP = tempfile.mkdtemp(prefix="upload-security-test-")
+_CWD = os.getcwd()
+os.chdir(_TMP)
+try:
+    import shared_backend as shared  # noqa: E402
+    import safe_paths  # noqa: E402
+    import documents_backend as docs  # noqa: E402
+    import file_gen_backend  # noqa: E402
+    import api  # noqa: E402
+    from fastapi.testclient import TestClient  # noqa: E402
+finally:
+    os.chdir(_CWD)
+    for name in _STUBBED:
+        sys.modules.pop(name, None)
+    sys.modules.update(_saved)
+
+UPLOAD_DIR = shared.UPLOAD_DIR
+GENERATED_DIR = file_gen_backend.GENERATED_DIR
+MB = 1024 * 1024
+
+
+def tree_checksums(root: str, skip=("uploaded_docs", "faiss_index")) -> dict:
+    sums = {}
+    for dirpath, dirnames, filenames in os.walk(root):
+        dirnames[:] = [d for d in dirnames if os.path.relpath(os.path.join(dirpath, d), root) not in skip]
+        for f in filenames:
+            if f.startswith("chatbot.db"):
+                continue  # the registry may legitimately change
+            p = os.path.join(dirpath, f)
+            with open(p, "rb") as fh:
+                sums[os.path.relpath(p, root)] = hashlib.sha256(fh.read()).hexdigest()
+    return sums
+
+
+class NameHelperTest(unittest.TestCase):
+    def test_clean_display_name(self):
+        c = safe_paths.clean_display_name
+        self.assertEqual(c("report.pdf"), "report.pdf")
+        self.assertEqual(c("../../evil.py"), "evil.py")
+        self.assertEqual(c("../../notes.txt"), "notes.txt")
+        self.assertEqual(c("/etc/passwd"), "passwd")
+        self.assertEqual(c("..\\..\\api.py"), "api.py")
+        self.assertEqual(c("C:\\Users\\me\\doc.docx"), "doc.docx")
+        self.assertEqual(c("a\x00b.pdf"), "ab.pdf")
+        self.assertEqual(c("bad\r\nname\t.txt"), "badname.txt")
+        self.assertEqual(c(".env"), "env")
+        self.assertEqual(len(c("x" * 400 + ".pdf")), 255)
+        self.assertTrue(c("x" * 400 + ".pdf").endswith(".pdf"))
+        for bad in ("", ".", "..", "/", "../", "  ", "\x00"):
+            with self.assertRaises(ValueError, msg=repr(bad)):
+                c(bad)
+
+    def test_check_extension(self):
+        ok = safe_paths.check_extension
+        self.assertEqual(ok("report.PDF"), ".pdf")
+        self.assertEqual(ok("data.csv"), ".csv")
+        for bad in ("evil.py", "passwd", "env", "api.py", "x.pdf.exe", "page.html"):
+            with self.assertRaises(ValueError, msg=bad) as cm:
+                ok(bad)
+            self.assertIn("Allowed types", str(cm.exception))
+            self.assertIn("PDF", str(cm.exception))
+
+    def test_resolve_inside(self):
+        base = tempfile.mkdtemp()
+        inside = safe_paths.resolve_inside(base, "a.txt")
+        self.assertEqual(str(inside), os.path.join(os.path.realpath(base), "a.txt"))
+        for bad in ("..", "../x", "../../etc/passwd", "/etc/passwd", "a/../../x", "", ".", "a\x00b"):
+            with self.assertRaises(FileNotFoundError, msg=repr(bad)):
+                safe_paths.resolve_inside(base, bad)
+
+    def test_symlink_escape_refused(self):
+        base, outside = tempfile.mkdtemp(), tempfile.mkdtemp()
+        os.symlink(outside, os.path.join(base, "link"))
+        with self.assertRaises(FileNotFoundError):
+            safe_paths.resolve_inside(base, "link/secret.txt")
+
+    def test_max_upload_bytes_from_env(self):
+        with mock.patch.dict(os.environ, {"MAX_UPLOAD_MB": ""}):
+            self.assertEqual(safe_paths.max_upload_bytes(), 50 * MB)
+        with mock.patch.dict(os.environ, {"MAX_UPLOAD_MB": "1"}):
+            self.assertEqual(safe_paths.max_upload_bytes(), MB)
+        with mock.patch.dict(os.environ, {"MAX_UPLOAD_MB": "nope"}):
+            self.assertEqual(safe_paths.max_upload_bytes(), 50 * MB)
+
+
+class ApiTestBase(unittest.TestCase):
+    def setUp(self):
+        self.root = tempfile.mkdtemp(prefix="case-", dir=_TMP)
+        os.chdir(self.root)
+        os.makedirs(UPLOAD_DIR)
+        os.makedirs(GENERATED_DIR)
+        shared.vectorstore = None
+        self.env = mock.patch.dict(os.environ, {"MAX_UPLOAD_MB": ""})
+        self.env.start()
+        # Files an attacker would like to overwrite or read.
+        for name, body in {"api.py": b"print('real app')\n", "chatbot.db.bak": b"db", "secret.csv": b"k,v\nkey,hunter2\n",
+                           "secret.txt": b"top secret"}.items():
+            with open(name, "wb") as f:
+                f.write(body)
+        self.client = TestClient(api.app)
+
+    def tearDown(self):
+        self.env.stop()
+        os.chdir(_CWD)
+
+    def upload(self, name, body=b"hello world, this is a test document.", ctype="text/plain"):
+        return self.client.post("/api/documents", files={"file": (name, body, ctype)})
+
+    def stored_files(self):
+        return sorted(os.listdir(UPLOAD_DIR))
+
+    def rows(self):
+        conn = docs._get_conn()
+        try:
+            return conn.execute("SELECT filename, file_path FROM documents ORDER BY uploaded_at").fetchall()
+        finally:
+            conn.close()
+
+
+class UploadTest(ApiTestBase):
+    def test_traversal_upload_of_code_or_db_is_rejected_and_writes_nothing(self):
+        before = tree_checksums(self.root)
+        for name in ("../api.py", "../chatbot.db", "../../evil.py", "/etc/passwd", "..\\..\\api.py", ".env"):
+            r = self.upload(name)
+            self.assertEqual(r.status_code, 400, name)
+            self.assertIn("Allowed types", r.json()["detail"])
+        self.assertEqual(tree_checksums(self.root), before)
+        self.assertEqual(self.stored_files(), [])
+        self.assertEqual(self.rows(), [])
+
+    def test_traversal_name_with_allowed_type_is_stored_safely_inside(self):
+        before = tree_checksums(self.root)
+        r = self.upload("../../ok.txt")
+        self.assertEqual(r.status_code, 200, r.text)
+        self.assertEqual(r.json()["filename"], "ok.txt")
+        self.assertEqual(tree_checksums(self.root), before)  # nothing outside changed
+        files = self.stored_files()
+        self.assertEqual(len(files), 1)
+        self.assertRegex(files[0], r"^[0-9a-f]{32}\.txt$")
+        (name, path), = self.rows()
+        self.assertEqual(name, "ok.txt")
+        self.assertTrue(safe_paths.stored_path_inside(UPLOAD_DIR, path))
+        # Citations show the display name, not the generated ID.
+        sources = {d.metadata["source"] for d in shared.vectorstore.docstore._dict.values()}
+        self.assertEqual(sources, {"ok.txt"})
+
+    def test_encoded_separators_and_absolute_names_stay_inside(self):
+        for name in ("..%2F..%2Fenc.txt", "%2e%2e%2fenc2.txt", "/tmp/abs.txt", "C:\\Windows\\win.txt"):
+            r = self.upload(name)
+            self.assertEqual(r.status_code, 200, f"{name}: {r.text}")
+            self.assertNotIn("/", r.json()["filename"])
+        for _, path in self.rows():
+            self.assertTrue(safe_paths.stored_path_inside(UPLOAD_DIR, path), path)
+        self.assertFalse(os.path.exists(os.path.join(self.root, "enc.txt")))
+
+    def test_disallowed_extension_400_lists_allowed_types(self):
+        r = self.upload("script.sh", b"rm -rf /")
+        self.assertEqual(r.status_code, 400)
+        self.assertIn(".sh files can't be uploaded", r.json()["detail"])
+        self.assertIn("PDF", r.json()["detail"])
+        self.assertEqual(self.stored_files(), [])
+
+    def test_repeat_name_never_overwrites(self):
+        self.assertEqual(self.upload("ok.txt", b"first version of the file").json()["filename"], "ok.txt")
+        self.assertEqual(self.upload("ok.txt", b"second version of the file").json()["filename"], "ok (2).txt")
+        self.assertEqual(self.upload("../ok.txt", b"third version of the file").json()["filename"], "ok (3).txt")
+        self.assertEqual(len(self.stored_files()), 3)
+        r = self.client.get("/api/documents/ok.txt/download")
+        self.assertEqual(r.content, b"first version of the file")
+        r = self.client.get("/api/documents/ok (2).txt/download")
+        self.assertEqual(r.content, b"second version of the file")
+
+    def test_unreadable_file_leaves_nothing_behind(self):
+        r = self.upload("broken.pdf", b"not really a pdf", "application/pdf")
+        self.assertEqual(r.status_code, 400)
+        self.assertEqual(self.stored_files(), [])
+        self.assertEqual(self.rows(), [])
+
+    def test_over_default_limit_returns_413_and_leaves_no_file(self):
+        r = self.upload("big.txt", b"a" * (51 * MB))
+        self.assertEqual(r.status_code, 413)
+        self.assertIn("50 MB", r.json()["detail"])
+        self.assertEqual(self.stored_files(), [])
+
+    def test_limit_from_env(self):
+        with mock.patch.dict(os.environ, {"MAX_UPLOAD_MB": "1"}):
+            r = self.upload("two.txt", b"a" * (2 * MB))
+            self.assertEqual(r.status_code, 413)
+            self.assertEqual(self.upload("small.txt", b"small file").status_code, 200)
+        self.assertEqual(len(self.stored_files()), 1)
+
+    def test_streamed_body_counted_without_content_length(self):
+        # Bodies with no Content-Length skip the middleware; the byte count in
+        # store_upload must still stop them and remove the partial file.
+        with self.assertRaises(safe_paths.UploadTooLarge):
+            docs.store_upload("big.txt", io.BytesIO(b"a" * (3 * MB)), max_bytes=2 * MB)
+        self.assertEqual(self.stored_files(), [])
+
+
+class DownloadTest(ApiTestBase):
+    def test_document_download_by_display_name(self):
+        self.upload("notes.txt", b"my notes")
+        r = self.client.get("/api/documents/notes.txt/download")
+        self.assertEqual(r.status_code, 200)
+        self.assertEqual(r.content, b"my notes")
+
+    def test_document_download_refuses_traversal_and_unknown(self):
+        self.upload("notes.txt", b"my notes")
+        for name in ("..%2Fapi.py", "..%5Capi.py", "%2e%2e", "..", "secret.txt", "api.py", "%2Fetc%2Fpasswd"):
+            r = self.client.get(f"/api/documents/{name}/download")
+            self.assertEqual(r.status_code, 404, name)
+            self.assertNotIn(b"real app", r.content)
+
+    def test_document_download_refuses_tampered_row(self):
+        conn = docs._get_conn()
+        conn.execute("INSERT INTO documents VALUES ('x.txt', ?, '2026-01-01', 0)", (os.path.join(self.root, "secret.txt"),))
+        conn.execute("INSERT INTO documents VALUES ('y.txt', 'uploaded_docs/../secret.txt', '2026-01-01', 0)")
+        conn.commit()
+        conn.close()
+        for name in ("x.txt", "y.txt"):
+            r = self.client.get(f"/api/documents/{name}/download")
+            self.assertEqual(r.status_code, 404, name)
+            self.assertNotIn(b"top secret", r.content)
+        self.assertEqual([d["filename"] for d in docs.audit_stored_paths()], ["x.txt", "y.txt"])
+
+    def test_generated_download(self):
+        with open(os.path.join(GENERATED_DIR, "out.txt"), "wb") as f:
+            f.write(b"generated")
+        r = self.client.get("/api/generated/out.txt")
+        self.assertEqual(r.status_code, 200)
+        self.assertEqual(r.content, b"generated")
+
+    def test_generated_download_refuses_anything_outside(self):
+        os.makedirs(os.path.join(GENERATED_DIR, "sub"))
+        for name in ("..%5Capi.py", "..%2Fapi.py", "%2e%2e", "..", "%2e%2e%2fapi.py", "%2Fetc%2Fpasswd",
+                     "%2F" + os.path.join(self.root, "api.py").lstrip("/").replace("/", "%2F"), "sub", "missing.txt"):
+            r = self.client.get(f"/api/generated/{name}")
+            self.assertEqual(r.status_code, 404, name)
+            self.assertNotIn(b"real app", r.content)
+        # Backslash names reach the handler on any OS; resolve_inside keeps them inside.
+        with self.assertRaises(FileNotFoundError):
+            safe_paths.resolve_inside(GENERATED_DIR, os.path.join("..", "api.py"))
+
+
+class LookupTest(ApiTestBase):
+    def test_delete_tampered_row_keeps_outside_file(self):
+        conn = docs._get_conn()
+        conn.execute("INSERT INTO documents VALUES ('x.txt', ?, '2026-01-01', 0)", (os.path.join(self.root, "api.py"),))
+        conn.commit()
+        conn.close()
+        self.assertEqual(self.client.delete("/api/documents/x.txt").status_code, 200)
+        self.assertTrue(os.path.exists(os.path.join(self.root, "api.py")))
+        self.assertEqual(self.rows(), [])
+
+    def test_delete_removes_stored_file(self):
+        self.upload("notes.txt", b"my notes")
+        self.assertEqual(len(self.stored_files()), 1)
+        self.client.delete("/api/documents/notes.txt")
+        self.assertEqual(self.stored_files(), [])
+
+    def test_analyze_data_cannot_read_outside_space(self):
+        with mock.patch("pandas.read_csv") as read_csv:
+            for name in ("../../secret.csv", "../secret.csv", os.path.join(self.root, "secret.csv"), "secret.csv"):
+                out = shared.analyze_data.invoke({"filename": name, "operation": "summary"})
+                self.assertIn("not found", out.lower(), name)
+            read_csv.assert_not_called()
+
+    def test_analyze_data_reads_uploaded_csv(self):
+        self.assertEqual(self.upload("sales.csv", b"region,amount\nnorth,10\nsouth,20\n", "text/csv").status_code, 200)
+        out = shared.analyze_data.invoke({"filename": "sales.csv", "operation": "summary"})
+        self.assertIn("region", out)
+        self.assertNotIn("not found", out.lower())
+
+    def test_kg_build_unknown_file_404_and_no_loader_runs(self):
+        with mock.patch.object(api, "build_knowledge_graph_for_file") as build:
+            for name in ("missing.pdf", "..%5Capi.py", "secret.txt", "api.py"):
+                r = self.client.post(f"/api/kg/{name}/build")
+                self.assertEqual(r.status_code, 404, name)
+            # An encoded "/" decodes into a different route, which never matches.
+            self.assertGreaterEqual(self.client.post("/api/kg/..%2Fapi.py/build").status_code, 400)
+            build.assert_not_called()
+
+    def test_kg_backend_looks_path_up(self):
+        import kg_backend
+        loader = mock.Mock(return_value=[])
+        with mock.patch.dict(kg_backend.LOADER_MAP, {".txt": loader}):
+            with self.assertRaises(FileNotFoundError):
+                kg_backend.build_knowledge_graph_for_file("../secret.txt")
+        loader.assert_not_called()
+
+
+if __name__ == "__main__":
+    unittest.main()

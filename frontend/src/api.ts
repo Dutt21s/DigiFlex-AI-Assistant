@@ -18,7 +18,15 @@ async function req<T>(path: string, init?: RequestInit): Promise<T> {
   const res = await fetch(path, init);
   if (!res.ok) {
     const text = await res.text().catch(() => "");
-    throw new Error(text.slice(0, 300) || `Request failed (${res.status})`);
+    // FastAPI errors are {"detail": "..."}; show just the message.
+    let message = text;
+    try {
+      const detail = JSON.parse(text)?.detail;
+      if (typeof detail === "string") message = detail;
+    } catch {
+      /* not JSON */
+    }
+    throw new Error(message.slice(0, 300) || `Request failed (${res.status})`);
   }
   const ct = res.headers.get("content-type") || "";
   return ct.includes("application/json") ? ((await res.json()) as T) : (undefined as T);
