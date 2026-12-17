@@ -19,7 +19,7 @@ from typing import Any, Optional
 
 from fastapi import FastAPI, File, HTTPException, Request, UploadFile
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import FileResponse, JSONResponse, StreamingResponse
+from fastapi.responses import FileResponse, HTMLResponse, JSONResponse, StreamingResponse
 from fastapi.staticfiles import StaticFiles
 from langchain_core.messages import AIMessage, HumanMessage, ToolMessage
 from langgraph.types import Command
@@ -44,6 +44,7 @@ from kg_backend import (
     list_kg_filenames,
 )
 import skills_backend
+import file_preview_backend as file_preview
 import tool_policy_backend
 from file_gen_backend import GENERATED_DIR
 
@@ -469,6 +470,25 @@ def generated_download(filename: str):
     if not path.is_file():
         raise HTTPException(404, "Generated file not found")
     return FileResponse(path, filename=path.name)
+
+
+@app.get("/api/generated/{filename}/preview")
+def generated_preview(filename: str):
+    """Self-contained HTML preview of a generated DOCX/XLSX/PPTX/ZIP (DFX-68)."""
+    try:
+        path = resolve_inside(GENERATED_DIR, filename)
+    except FileNotFoundError:
+        raise HTTPException(404, "Generated file not found")
+    if not path.is_file():
+        raise HTTPException(404, "Generated file not found")
+    if path.suffix.lower() not in file_preview.PREVIEWABLE:
+        raise HTTPException(415, "No preview for this file type")
+    headers = {"Content-Security-Policy": file_preview.PREVIEW_CSP, "X-Content-Type-Options": "nosniff"}
+    try:
+        body, status = file_preview.render_preview(path), 200
+    except file_preview.PreviewError as e:
+        body, status = file_preview.error_page(path.name, str(e)), 422
+    return HTMLResponse(body, status_code=status, headers=headers)
 
 
 @app.delete("/api/documents/{filename}")

@@ -7,7 +7,7 @@ interface Props {
   onClose: () => void;
 }
 
-type PreviewMode = "iframe" | "csv-table" | "icon-only";
+type PreviewMode = "iframe" | "csv-table" | "server-preview" | "icon-only";
 
 function ext(filename: string) {
   return filename.split(".").pop()?.toLowerCase() ?? "";
@@ -17,6 +17,8 @@ function previewMode(filename: string): PreviewMode {
   const e = ext(filename);
   if (e === "pdf" || e === "html" || e === "txt") return "iframe";
   if (e === "csv") return "csv-table";
+  // Rendered to HTML by the backend (DFX-68).
+  if (e === "docx" || e === "xlsx" || e === "pptx" || e === "zip") return "server-preview";
   return "icon-only";
 }
 
@@ -94,6 +96,16 @@ export function FileViewerDrawer({ url, filename, onClose }: Props) {
             />
           )}
           {mode === "csv-table" && <CsvTable url={url} />}
+          {mode === "server-preview" && (
+            // Script-free HTML from /preview; an empty sandbox blocks scripts,
+            // forms and same-origin access entirely.
+            <iframe
+              className="fv-iframe"
+              src={`${url}/preview`}
+              title={`Preview of ${filename}`}
+              sandbox=""
+            />
+          )}
           {mode === "icon-only" && (
             <div className="fv-icon-preview">
               <FileIcon filename={filename} />
