@@ -200,5 +200,13 @@ class ConvertTest(unittest.TestCase):
         self.assertEqual(ex.markdown_table([["x"], ["line\nbreak"]]), "| x |\n|---|\n| line break |")
 
 
+class FrontendTypesTest(unittest.TestCase):
+    def test_file_picker_accepts_exactly_the_supported_types(self):
+        import re
+        src = open(os.path.join(ROOT, "frontend", "src", "components", "AttachmentChips.tsx")).read()
+        block = re.search(r"SUPPORTED_EXTENSIONS = \[(.*?)\];", src, re.S).group(1)
+        self.assertEqual(sorted(re.findall(r'"(\.[a-z]+)"', block)), sorted(ex.CONVERTERS))
+
+
 if __name__ == "__main__":
     unittest.main()

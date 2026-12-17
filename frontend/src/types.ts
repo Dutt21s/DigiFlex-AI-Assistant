@@ -6,6 +6,20 @@ export interface Attachment {
   filename: string;
 }
 
+/** A file in the composer, from picking it until the message is sent (DFX-101). */
+export interface ComposerFile {
+  key: string; // local id
+  name: string; // local file name
+  size: number;
+  status: "uploading" | "ready" | "failed";
+  progress: number; // 0–1 of bytes sent
+  error?: string; // server message when failed
+  warning?: string; // ready, but no text could be read
+  file_id?: string; // set when ready
+  filename?: string; // name saved in Space (may differ, e.g. "report (2).pdf")
+  file?: File; // kept for retry
+}
+
 export interface Message {
   role: Role;
   content: string;

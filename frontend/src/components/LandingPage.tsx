@@ -1,4 +1,4 @@
-import { useRef, useState } from "react";
+import { useRef } from "react";
 import {
   ArrowRight,
   ArrowUp,
@@ -16,11 +16,9 @@ import {
   Sparkles,
   ShieldCheck,
   User,
-  Paperclip,
-  X,
 } from "lucide-react";
-import type { Attachment, ThreadSummary, DocumentItem } from "../types";
-import { AttachmentChips } from "./AttachmentChips";
+import type { ComposerFile, ThreadSummary } from "../types";
+import { AddFilesButton, AttachmentTray, useFileDrop } from "./AttachmentChips";
 
 /** Compass rose SVG — decorative illustration matching the Figma design */
 function CompassIllustration() {
@@ -48,27 +46,23 @@ function CompassIllustration() {
   );
 }
 
-type AttachTab = "device" | "space";
-
 interface LandingPageProps {
   threads: ThreadSummary[];
-  documents: DocumentItem[];
   /** Composer state lives in App so attachments reach the first message. */
   text: string;
   onTextChange: (text: string) => void;
-  attachments: Attachment[];
-  uploading: boolean;
+  files: ComposerFile[];
   canSend: boolean;
   onSend: () => void;
-  onRemoveAttachment: (fileId: string) => void;
-  onAttachSpaceFile: (filename: string) => void;
+  onAddFiles: (files: File[]) => void;
+  onRemoveFile: (key: string) => void;
+  onRetryFile: (key: string) => void;
   onNewChat: () => void;
   onSelectThread: (id: string) => void;
   onOpenSpace: () => void;
   onOpenSearch: () => void;
   onOpenSkillLibrary: () => void;
   onOpenTools: () => void;
-  onUploadFiles: (files: FileList) => void;
 }
 
 const TOOL_CARDS = [
@@ -97,26 +91,22 @@ const TOOL_CARDS = [
 
 export function LandingPage({
   threads,
-  documents,
   text,
   onTextChange,
-  attachments,
-  uploading,
+  files,
   canSend,
   onSend,
-  onRemoveAttachment,
-  onAttachSpaceFile,
+  onAddFiles,
+  onRemoveFile,
+  onRetryFile,
   onNewChat,
   onSelectThread,
   onOpenSpace,
   onOpenSearch,
   onOpenSkillLibrary,
   onOpenTools,
-  onUploadFiles,
 }: LandingPageProps) {
-  const [attachOpen, setAttachOpen] = useState(false);
-  const [attachTab, setAttachTab] = useState<AttachTab>("device");
-  const fileInputRef = useRef<HTMLInputElement>(null);
+  const drop = useFileDrop(onAddFiles);
   const textareaRef = useRef<HTMLTextAreaElement>(null);
 
   function submit() {
@@ -260,12 +250,8 @@ export function LandingPage({
             </div>
 
             {/* ── Prompt composer ── */}
-            <div className="lp-composer">
-              <AttachmentChips
-                attachments={attachments}
-                uploading={uploading}
-                onRemove={onRemoveAttachment}
-              />
+            <div className={`lp-composer${drop.dragging ? " is-dragging" : ""}`} {...drop.dropProps}>
+              <AttachmentTray files={files} onRemove={onRemoveFile} onRetry={onRetryFile} />
 
               {/* Textarea */}
               <textarea
@@ -277,6 +263,7 @@ export function LandingPage({
                 value={text}
                 onChange={handleTextChange}
                 onKeyDown={handleKeyDown}
+                onPaste={drop.onPaste}
                 autoFocus
               />
 
@@ -285,88 +272,7 @@ export function LandingPage({
                 {/* Left: attach + tools */}
                 <div className="lp-composer-tools">
 
-                  {/* Attach popover */}
-                  <div className="lp-attach-wrap">
-                    <button
-                      className="lp-ctrl-btn"
-                      title="Attach file"
-                      onClick={() => setAttachOpen((o) => !o)}
-                    >
-                      <Paperclip size={15} />
-                      <span>Attach</span>
-                    </button>
-
-                    {attachOpen && (
-                      <div className="lp-attach-popover">
-                        {/* Popover header */}
-                        <div className="lp-attach-header">
-                          <div className="lp-attach-tabs">
-                            {(["device", "space"] as AttachTab[]).map((t) => (
-                              <button
-                                key={t}
-                                className={`lp-attach-tab ${attachTab === t ? "lp-attach-tab-active" : ""}`}
-                                onClick={() => setAttachTab(t)}
-                              >
-                                {t === "device" ? "💻 Device" : "🗂️ Space"}
-                              </button>
-                            ))}
-                          </div>
-                          <button className="lp-attach-close" onClick={() => setAttachOpen(false)}>
-                            <X size={13} />
-                          </button>
-                        </div>
-
-                        {/* Device tab */}
-                        {attachTab === "device" && (
-                          <div className="lp-attach-body">
-                            <button
-                              className="lp-attach-pick-btn"
-                              onClick={() => fileInputRef.current?.click()}
-                            >
-                              Choose files…
-                            </button>
-                            <input
-                              ref={fileInputRef}
-                              type="file"
-                              multiple
-                              hidden
-                              onChange={(e) => {
-                                if (e.target.files) {
-                                  onUploadFiles(e.target.files);
-                                  setAttachOpen(false);
-                                  e.target.value = "";
-                                }
-                              }}
-                            />
-                            <p className="lp-attach-hint">PDF (also scans), Word, Excel, PowerPoint, CSV, TXT, JSON, images</p>
-                          </div>
-                        )}
-
-                        {/* Space tab */}
-                        {attachTab === "space" && (
-                          <div className="lp-attach-body">
-                            {documents.length === 0 ? (
-                              <p className="lp-attach-hint">No files in Space yet.</p>
-                            ) : (
-                              documents.map((d) => (
-                                <button
-                                  key={d.filename}
-                                  className="lp-attach-file-btn"
-                                  onClick={() => {
-                                    onAttachSpaceFile(d.filename);
-                                    setAttachOpen(false);
-                                  }}
-                                >
-                                  📄 {d.filename}
-                                </button>
-                              ))
-                            )}
-                          </div>
-                        )}
-
-                      </div>
-                    )}
-                  </div>
+                  <AddFilesButton onFiles={onAddFiles} className="lp-add-files" />
 
                 </div>
 

@@ -107,6 +107,46 @@ export const uploadDocument = (file: File) => {
     body: form,
   });
 };
+export interface UploadResult {
+  filename: string;
+  file_id: string;
+  rag_chunks: number;
+  readable?: boolean;
+}
+
+/** Upload one file to Space, reporting progress (0–1) as bytes are sent.
+ *  fetch() can't report upload progress, so this uses XMLHttpRequest.
+ *  Rejects with the server's message; call abort() to cancel. */
+export function uploadDocumentWithProgress(file: File, onProgress: (fraction: number) => void) {
+  const xhr = new XMLHttpRequest();
+  const promise = new Promise<UploadResult>((resolve, reject) => {
+    xhr.open("POST", "/api/documents");
+    xhr.responseType = "text";
+    xhr.upload.onprogress = (e) => {
+      if (e.lengthComputable && e.total > 0) onProgress(Math.min(1, e.loaded / e.total));
+    };
+    xhr.onload = () => {
+      let body: any = null;
+      try {
+        body = JSON.parse(xhr.responseText);
+      } catch {
+        /* not JSON */
+      }
+      if (xhr.status >= 200 && xhr.status < 300 && body) resolve(body as UploadResult);
+      else {
+        const detail = typeof body?.detail === "string" ? body.detail : xhr.responseText;
+        reject(new Error((detail || `Upload failed (${xhr.status})`).slice(0, 300)));
+      }
+    };
+    xhr.onerror = () => reject(new Error("The upload failed. Check your connection and try again."));
+    xhr.onabort = () => reject(new DOMException("Upload cancelled", "AbortError"));
+    const form = new FormData();
+    form.append("file", file);
+    xhr.send(form);
+  });
+  return { promise, abort: () => xhr.abort() };
+}
+
 export const deleteDocument = (filename: string) =>
   req(`/api/documents/${encodeURIComponent(filename)}`, { method: "DELETE" });
 export const clearDocuments = () => req("/api/documents", { method: "DELETE" });
