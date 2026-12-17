@@ -7,6 +7,7 @@ Since DFX-11, uploaded files are stored under a generated name
 name any more: callers look the stored path up with get_document_path(),
 which also refuses any stored path that resolves outside UPLOAD_DIR.
 """
+import hashlib
 import logging
 import os
 import sqlite3
@@ -15,12 +16,17 @@ from datetime import datetime, timezone
 from typing import BinaryIO, Optional, Union
 
 from shared_backend import ingest_file as _ingest_file_rag, clear_documents as _clear_vectorstore, UPLOAD_DIR
+import shared_backend
 import extract_backend
 from safe_paths import UploadTooLarge, check_extension, clean_display_name, max_upload_bytes, stored_path_inside
 
 DOCS_DB_PATH = "chatbot.db"
 CHUNK_SIZE = 1024 * 1024
 log = logging.getLogger(__name__)
+
+
+# Columns added after the table first shipped (DFX-102); added in place.
+_ADDED_COLUMNS = {"size": "INTEGER", "content_hash": "TEXT", "source_thread_id": "TEXT"}
 
 
 def _get_conn():
@@ -33,7 +39,20 @@ def _get_conn():
             rag_chunks INTEGER DEFAULT 0
         )
     """)
+    have = {r[1] for r in conn.execute("PRAGMA table_info(documents)")}
+    for column, kind in _ADDED_COLUMNS.items():
+        if column not in have:
+            conn.execute(f"ALTER TABLE documents ADD COLUMN {column} {kind}")
+    conn.commit()
     return conn
+
+
+def file_sha256(path: str) -> str:
+    h = hashlib.sha256()
+    with open(path, "rb") as f:
+        while chunk := f.read(CHUNK_SIZE):
+            h.update(chunk)
+    return h.hexdigest()
 
 
 def _discard(*paths: Optional[str]):
@@ -92,17 +111,25 @@ def _unique_name(conn, name: str) -> str:
     return f"{stem} ({n}){ext}"
 
 
-def upload_and_register(display_name: str, file_path: str) -> tuple[str, int]:
+def register_upload(display_name: str, file_path: str) -> dict:
     """Register an already-stored file (see store_upload), index it for RAG
-    and return (final_display_name, rag_chunks). A name already in Space
-    gets a " (2)" suffix — no upload ever replaces another. On failure the
-    stored file and its registry row are removed."""
+    and return its Space entry (see list_documents) plus "duplicate".
+
+    A file whose content is already in Space reuses that entry: the new copy
+    is discarded and nothing is indexed twice (DFX-102). A different file
+    with a name already in Space gets a " (2)" suffix — no upload ever
+    replaces another. On failure the stored file and its row are removed."""
+    digest = file_sha256(file_path)
     conn = _get_conn()
     try:
+        for (existing,) in conn.execute("SELECT filename FROM documents WHERE content_hash = ?", (digest,)).fetchall():
+            if get_document_path(existing) is not None:
+                _discard(file_path)
+                return {**find_document(filename=existing), "duplicate": True}
         name = _unique_name(conn, display_name)
         conn.execute(
-            "INSERT INTO documents (filename, file_path, uploaded_at, rag_chunks) VALUES (?, ?, ?, 0)",
-            (name, file_path, datetime.now(timezone.utc).isoformat()),
+            "INSERT INTO documents (filename, file_path, uploaded_at, rag_chunks, size, content_hash) VALUES (?, ?, ?, 0, ?, ?)",
+            (name, file_path, datetime.now(timezone.utc).isoformat(), os.path.getsize(file_path), digest),
         )
         conn.commit()
         try:
@@ -114,9 +141,15 @@ def upload_and_register(display_name: str, file_path: str) -> tuple[str, int]:
             raise
         conn.execute("UPDATE documents SET rag_chunks = ? WHERE filename = ?", (num_chunks, name))
         conn.commit()
-        return name, num_chunks
     finally:
         conn.close()
+    return {**find_document(filename=name), "duplicate": False}
+
+
+def upload_and_register(display_name: str, file_path: str) -> tuple[str, int]:
+    """register_upload, returning (display_name, rag_chunks)."""
+    doc = register_upload(display_name, file_path)
+    return doc["filename"], doc["rag_chunks"]
 
 
 def save_and_register(raw_name: str, data: Union[bytes, BinaryIO]) -> tuple[str, int]:
@@ -133,16 +166,51 @@ def file_id_for(stored_path: str) -> str:
     return os.path.splitext(os.path.basename(stored_path))[0]
 
 
+def _size_of(path: str, stored: Optional[int]) -> Optional[int]:
+    if stored is not None:
+        return stored
+    try:
+        return os.path.getsize(path)
+    except OSError:
+        return None
+
+
 def list_documents() -> list[dict]:
+    """Space, newest first. `status` is "ready" when text was indexed, or
+    "no_text" when none could be read (DFX-102)."""
     conn = _get_conn()
     rows = conn.execute(
-        "SELECT filename, file_path, uploaded_at, rag_chunks FROM documents ORDER BY uploaded_at DESC"
+        "SELECT filename, file_path, uploaded_at, rag_chunks, size, source_thread_id "
+        "FROM documents ORDER BY uploaded_at DESC"
     ).fetchall()
     conn.close()
     return [
-        {"filename": r[0], "file_id": file_id_for(r[1]), "file_path": r[1], "uploaded_at": r[2], "rag_chunks": r[3]}
+        {
+            "filename": r[0],
+            "file_id": file_id_for(r[1]),
+            "file_path": r[1],
+            "uploaded_at": r[2],
+            "rag_chunks": r[3],
+            "type": os.path.splitext(r[0])[1].lstrip(".").lower(),
+            "size": _size_of(r[1], r[4]),
+            "source_thread_id": r[5],
+            "status": "ready" if r[3] else "no_text",
+        }
         for r in rows
     ]
+
+
+def set_source_thread(filenames: list[str], thread_id: str) -> None:
+    """Remember the chat a file was first sent in ("Open chat" in Space)."""
+    if not filenames or not thread_id:
+        return
+    conn = _get_conn()
+    conn.executemany(
+        "UPDATE documents SET source_thread_id = ? WHERE filename = ? AND source_thread_id IS NULL",
+        [(thread_id, name) for name in filenames],
+    )
+    conn.commit()
+    conn.close()
 
 
 def find_document(file_id: Optional[str] = None, filename: Optional[str] = None) -> Optional[dict]:
@@ -186,6 +254,8 @@ def remove_document(filename: str):
     if os.path.isfile(row[0]):
         os.remove(row[0])
     extract_backend.remove_sidecar(row[0])
+    # Its chunks leave the search index, so no answer can use it (DFX-102).
+    shared_backend.remove_from_index(filename)
 
 
 def clear_all_documents():
@@ -205,12 +275,15 @@ def audit_stored_paths() -> list[dict]:
     return bad
 
 
-def reindex_unreadable() -> list[str]:
-    """Index documents that produced no text when uploaded, e.g. scanned
-    PDFs before OCR was added (DFX-106). Returns the names now indexed."""
+def reindex_missing() -> list[str]:
+    """Index every Space file that has no chunks in the search index: files
+    that produced no text before Markdown/OCR conversion (DFX-106), and files
+    whose chunks were labelled with an older name and so were removed as
+    leftovers (DFX-102). Returns the names now indexed."""
+    indexed = shared_backend.indexed_sources()
     fixed = []
     for d in list_documents():
-        if d["rag_chunks"]:
+        if d["filename"] in indexed:
             continue
         path = get_document_path(d["filename"])
         if path is None:
@@ -220,12 +293,43 @@ def reindex_unreadable() -> list[str]:
         except Exception as e:
             log.warning("Could not re-index %r: %s", d["filename"], e)
             continue
+        conn = _get_conn()
+        conn.execute("UPDATE documents SET rag_chunks = ? WHERE filename = ?", (chunks, d["filename"]))
+        conn.commit()
+        conn.close()
         if chunks:
-            conn = _get_conn()
-            conn.execute("UPDATE documents SET rag_chunks = ? WHERE filename = ?", (chunks, d["filename"]))
-            conn.commit()
-            conn.close()
             fixed.append(d["filename"])
     if fixed:
-        log.info("Re-indexed documents that had no text before: %s", ", ".join(fixed))
+        log.info("Indexed Space files that were missing from search: %s", ", ".join(fixed))
     return fixed
+
+
+def backfill_metadata() -> int:
+    """Fill in size and content hash for files uploaded before DFX-102."""
+    conn = _get_conn()
+    rows = conn.execute("SELECT filename FROM documents WHERE content_hash IS NULL OR size IS NULL").fetchall()
+    filled = 0
+    for (name,) in rows:
+        path = get_document_path(name)
+        if path is None:
+            continue
+        conn.execute("UPDATE documents SET size = ?, content_hash = ? WHERE filename = ?",
+                     (os.path.getsize(path), file_sha256(path), name))
+        filled += 1
+    conn.commit()
+    conn.close()
+    return filled
+
+
+def space_maintenance() -> None:
+    """Startup clean-up, run in the background: drop index chunks of files
+    no longer in Space, fill in metadata, and index every Space file that is
+    missing from search (DFX-102, DFX-106)."""
+    try:
+        removed = shared_backend.purge_orphan_chunks(d["filename"] for d in list_documents())
+        if removed:
+            log.info("Removed %d search chunks of files no longer in Space", removed)
+        backfill_metadata()
+    except Exception:
+        log.exception("Space clean-up failed")
+    reindex_missing()

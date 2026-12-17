@@ -69,6 +69,7 @@ function AppInner() {
   const [viewerFile, setViewerFile] = useState<{ url: string; filename: string; extractedText?: boolean } | null>(null);
 
   const [spaceOpen, setSpaceOpen] = useState(false);
+  const [spaceNotice, setSpaceNotice] = useState("");
   const [toolsOpen, setToolsOpen] = useState(false);
   const [searchOpen, setSearchOpen] = useState(false);
   const [skillView, setSkillView] = useState<string | null>(null);
@@ -225,13 +226,45 @@ function AppInner() {
   // Space dialog: upload to Space only (nothing is attached to the message).
   async function uploadToSpace(files: FileList) {
     setWorkspaceError("");
+    setSpaceNotice("");
+    const notes: string[] = [];
     try {
-      for (const file of Array.from(files)) await api.uploadDocument(file);
+      for (const file of Array.from(files)) {
+        const saved = await api.uploadDocument(file);
+        if (saved.duplicate) notes.push(`"${file.name}" is already in Space as "${saved.filename}".`);
+        else if (saved.readable === false) notes.push(`No text could be read from "${saved.filename}".`);
+      }
     } catch (error) {
       setWorkspaceError(error instanceof Error ? error.message : "The file could not be uploaded.");
     } finally {
+      setSpaceNotice(notes.join(" "));
       await refreshDocuments();
     }
+  }
+
+  /** Space → "New chat": a new chat with this file already attached (DFX-102). */
+  function startChatWithFile(doc: DocumentItem) {
+    setSpaceOpen(false);
+    setSpaceNotice("");
+    newChat();
+    uploadAborts.current.forEach((abort) => abort());
+    setComposerFiles([{
+      key: crypto.randomUUID(),
+      name: doc.filename,
+      size: doc.size ?? 0,
+      status: "ready",
+      progress: 1,
+      file_id: doc.file_id,
+      filename: doc.filename,
+      warning: doc.status === "no_text" ? "No text could be read from this file, so answers can't use its contents." : undefined,
+    }]);
+  }
+
+  /** Space → "Open chat": the conversation the file was first sent in. */
+  function openChatFromSpace(threadId: string) {
+    setSpaceOpen(false);
+    setSpaceNotice("");
+    void switchThread(threadId).catch(() => setWorkspaceError("This conversation could not open. Please try again."));
   }
 
   // ---- Composer files (DFX-100 / DFX-101) ----
@@ -251,6 +284,7 @@ function AppInner() {
           file_id: saved.file_id,
           filename: saved.filename,
           file: undefined,
+          note: saved.duplicate ? "Already in Space" : undefined,
           warning: saved.readable === false
             ? "No text could be read from this file, so answers can't use its contents."
             : undefined,
@@ -347,6 +381,25 @@ function AppInner() {
     </div>
   ) : null;
 
+  const spaceDialog = (
+    <SpaceDialog
+      onClose={() => { setSpaceOpen(false); setSpaceNotice(""); }}
+      documents={documents}
+      threads={threads}
+      notice={spaceNotice}
+      onUploadFiles={(files) => uploadToSpace(files)}
+      onDeleteDocument={deleteDocument}
+      onClearDocuments={() => api.clearDocuments().then(refreshDocuments)}
+      onViewFile={(d) => openAttachment({ file_id: d.file_id, filename: d.filename })}
+      onStartChat={startChatWithFile}
+      onOpenChat={openChatFromSpace}
+      kgStatus={{ configured: kgConfigured, built: kgBuilt, building: kgBuilding, errors: kgErrors }}
+      onBuildKg={buildKg}
+      onViewKg={(f) => { setSpaceOpen(false); setKgViewerFile(f); }}
+      onDeleteKg={deleteKgHandler}
+    />
+  );
+
   const searchDialog = searchOpen ? (
     <ChatSearchDialog
       onClose={() => setSearchOpen(false)}
@@ -402,19 +455,7 @@ function AppInner() {
           onOpenTools={() => setToolsOpen(true)}
         />
         {toolsOpen && <ToolsDialog onClose={() => setToolsOpen(false)} />}
-        {spaceOpen && (
-          <SpaceDialog
-            onClose={() => setSpaceOpen(false)}
-            documents={documents}
-            onUploadFiles={(files) => uploadToSpace(files)}
-            onDeleteDocument={deleteDocument}
-            onClearDocuments={() => api.clearDocuments().then(refreshDocuments)}
-            kgStatus={{ configured: kgConfigured, built: kgBuilt, building: kgBuilding, errors: kgErrors }}
-            onBuildKg={buildKg}
-            onViewKg={(f) => { setSpaceOpen(false); setKgViewerFile(f); }}
-            onDeleteKg={deleteKgHandler}
-          />
-        )}
+        {spaceOpen && spaceDialog}
         {kgViewerFile && <KgViewerModal filename={kgViewerFile} onClose={() => setKgViewerFile(null)} />}
         {viewerFile && (
           <FileViewerDrawer
@@ -628,19 +669,7 @@ function AppInner() {
           onClose={() => setViewerFile(null)}
         />
       )}
-      {spaceOpen && (
-        <SpaceDialog
-          onClose={() => setSpaceOpen(false)}
-          documents={documents}
-          onUploadFiles={(files) => uploadToSpace(files)}
-          onDeleteDocument={deleteDocument}
-          onClearDocuments={() => api.clearDocuments().then(refreshDocuments)}
-          kgStatus={{ configured: kgConfigured, built: kgBuilt, building: kgBuilding, errors: kgErrors }}
-          onBuildKg={buildKg}
-          onViewKg={(f) => { setSpaceOpen(false); setKgViewerFile(f); }}
-          onDeleteKg={deleteKgHandler}
-        />
-      )}
+      {spaceOpen && spaceDialog}
       {kgViewerFile && <KgViewerModal filename={kgViewerFile} onClose={() => setKgViewerFile(null)} />}
       {toolsOpen && <ToolsDialog onClose={() => setToolsOpen(false)} />}
     </div>

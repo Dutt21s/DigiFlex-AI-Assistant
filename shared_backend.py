@@ -12,6 +12,7 @@ from dotenv import load_dotenv
 from pathlib import Path
 import pandas as pd
 import shutil
+import threading
 import os
 
 load_dotenv()
@@ -74,6 +75,10 @@ def _load_markdown(path: str) -> list[Document]:
 LOADER_MAP = {ext: _load_markdown for ext in extract_backend.CONVERTERS}
 
 
+# Uploads, deletes and the startup clean-up all change the index; one at a time.
+_index_lock = threading.RLock()
+
+
 def ingest_file(file_path: str, source_name: str | None = None) -> int:
     """Convert a stored file to Markdown and index it for RAG. `source_name`
     is the name citations show (files are stored under generated names
@@ -95,13 +100,50 @@ def ingest_file(file_path: str, source_name: str | None = None) -> int:
     if not chunks:
         return 0
 
-    if vectorstore is None:
-        vectorstore = FAISS.from_documents(chunks, embeddings)
-    else:
-        vectorstore.add_documents(chunks)
-
-    vectorstore.save_local(FAISS_INDEX_DIR)
+    with _index_lock:
+        if vectorstore is None:
+            vectorstore = FAISS.from_documents(chunks, embeddings)
+        else:
+            vectorstore.add_documents(chunks)
+        vectorstore.save_local(FAISS_INDEX_DIR)
     return len(chunks)
+
+
+def _remove_chunks(keep) -> int:
+    """Delete every indexed chunk whose source `keep(source)` rejects; save
+    the index (or drop it when empty). Returns the number removed."""
+    global vectorstore
+    with _index_lock:
+        if vectorstore is None:
+            return 0
+        ids = [i for i, d in vectorstore.docstore._dict.items() if not keep(d.metadata.get("source"))]
+        if not ids:
+            return 0
+        if len(ids) == vectorstore.index.ntotal:
+            clear_documents()
+        else:
+            vectorstore.delete(ids)
+            vectorstore.save_local(FAISS_INDEX_DIR)
+        return len(ids)
+
+
+def indexed_sources() -> set:
+    """Names of the files that have chunks in the search index."""
+    with _index_lock:
+        if vectorstore is None:
+            return set()
+        return {d.metadata.get("source") for d in vectorstore.docstore._dict.values()}
+
+
+def remove_from_index(source_name: str) -> int:
+    """Remove a deleted Space file's chunks, so answers can't use it (DFX-102)."""
+    return _remove_chunks(lambda source: source != source_name)
+
+
+def purge_orphan_chunks(valid_sources) -> int:
+    """Remove chunks of files no longer in Space (deleted before DFX-102)."""
+    valid = set(valid_sources)
+    return _remove_chunks(lambda source: source in valid)
 
 
 def load_attachment_text(filename: str) -> str | None:
@@ -118,9 +160,10 @@ def load_attachment_text(filename: str) -> str | None:
 
 def clear_documents():
     global vectorstore
-    vectorstore = None
-    if os.path.exists(FAISS_INDEX_DIR):
-        shutil.rmtree(FAISS_INDEX_DIR)
+    with _index_lock:
+        vectorstore = None
+        if os.path.exists(FAISS_INDEX_DIR):
+            shutil.rmtree(FAISS_INDEX_DIR)
 
 
 def search_documents(query: str, files: list[str] | None = None, k: int = 4) -> list[Document]:
