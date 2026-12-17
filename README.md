@@ -74,7 +74,8 @@ streamlit run streamlit_frontend.py
 
 ```bash
 .venv/bin/python -m unittest discover -s tests      # backend unit tests (no network)
-cd frontend && npm run test:e2e                      # Playwright, backend mocked
+cd frontend && npm run test:e2e                      # Playwright: mocked backend, plus the real
+                                                     # backend with a fake model (tests/e2e_server.py)
 .venv/bin/python evals/attached_files_eval.py -v     # real model; needs OPENAI_API_KEY
 ```
 

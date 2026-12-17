@@ -453,6 +453,14 @@ def _too_large_detail() -> str:
     return f"The file is larger than the {max_upload_bytes() // (1024 * 1024)} MB upload limit."
 
 
+@app.get("/api/limits")
+def limits():
+    """Upload limit, so the app can refuse a too-large file before sending it
+    (DFX-104): the server's early 413 closes the connection mid-upload, which
+    a proxy can turn into a bare 500."""
+    return {"max_upload_bytes": max_upload_bytes(), "too_large_message": _too_large_detail()}
+
+
 @app.middleware("http")
 async def limit_upload_size(request: Request, call_next):
     """Reject an oversized upload from its Content-Length before the body is

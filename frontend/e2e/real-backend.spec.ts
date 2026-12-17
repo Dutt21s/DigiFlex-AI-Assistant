@@ -1,0 +1,101 @@
+import { readFileSync } from "node:fs";
+import { expect, test, type Page } from "@playwright/test";
+
+// DFX-104: the attach-and-ask flow against the real backend (tests/e2e_server.py):
+// real uploads, Markdown conversion, Space, attachments, retrieval and the
+// LangGraph graph; only the chat model is faked. The fake model quotes and
+// cites each attached file that reached it, so an answer shows which files
+// were used.
+
+const fixture = (name: string) => new URL(`./fixtures/${name}`, import.meta.url).pathname;
+const answer = (page: Page) => page.locator(".chat-message.assistant").last();
+const box = (page: Page) => page.getByRole("textbox", { name: "Message" });
+
+async function addFiles(page: Page, names: string[]) {
+  const chooser = page.waitForEvent("filechooser");
+  await page.getByRole("button", { name: "Add files" }).click();
+  await (await chooser).setFiles(names.map(fixture));
+  // Each file is uploaded and converted (OCR for images) before it is ready.
+  for (const name of names) await expect(page.getByRole("button", { name: new RegExp(`^Open ${name.replace(".", "\\.")}`) })).toBeVisible({ timeout: 30_000 });
+}
+
+async function ask(page: Page, text: string) {
+  await box(page).fill(text);
+  await page.getByRole("button", { name: "Send message" }).click();
+  await expect(answer(page)).toContainText("From the attached files", { timeout: 30_000 });
+}
+
+async function uploadToSpace(page: Page, name: string, mimeType: string) {
+  const r = await page.request.post("/api/documents", {
+    multipart: { file: { name, mimeType, buffer: readFileSync(fixture(name)) } },
+  });
+  expect(r.ok()).toBe(true);
+  return r.json();
+}
+
+test("1. Home → + → DOCX → chip ready → ask → the answer cites the DOCX", async ({ page }) => {
+  await page.goto("/");
+  await addFiles(page, ["claim.docx"]);
+  await ask(page, "analyse the file");
+  await expect(answer(page)).toContainText("claim.docx begins");
+  await expect(answer(page)).toContainText("Claim DX-4471");
+});
+
+test("2. chat → attach two files → compare → both are cited", async ({ page }) => {
+  await page.goto("/");
+  await addFiles(page, ["claim.docx"]);
+  await ask(page, "first question");
+  await addFiles(page, ["sample.pdf", "budget.xlsx"]);
+  await ask(page, "compare these two files");
+  await expect(answer(page)).toContainText("sample.pdf begins");
+  await expect(answer(page)).toContainText("PDF preview works");
+  await expect(answer(page)).toContainText("budget.xlsx begins");
+  await expect(answer(page)).toContainText("Rent");
+});
+
+test("3. a decoy in Space doesn't win over the attached file", async ({ page }) => {
+  await page.goto("/");
+  await uploadToSpace(page, "resume.txt", "text/plain"); // matches "claim", "insurance", "files" strongly
+  await addFiles(page, ["claim.docx"]);
+  await ask(page, "what does this insurance claim file say?");
+  await expect(answer(page)).toContainText("claim.docx begins");
+  await expect(answer(page)).not.toContainText("resume.txt");
+  await expect(answer(page)).not.toContainText("Jane Doe");
+});
+
+test("4. an oversize upload shows the error on its chip and Send stays blocked", async ({ page }) => {
+  await page.goto("/");
+  const chooser = page.waitForEvent("filechooser");
+  await page.getByRole("button", { name: "Add files" }).click();
+  await (await chooser).setFiles([{ name: "big.pdf", mimeType: "application/pdf", buffer: Buffer.alloc(2 * 1024 * 1024, 65) }]);
+  const chip = page.getByRole("list", { name: "Attached files" }).getByRole("listitem").filter({ hasText: "big.pdf" });
+  await expect(chip).toContainText("larger than the 1 MB upload limit", { timeout: 15_000 });
+  await expect(page.getByRole("button", { name: "Retry big.pdf" })).toHaveCount(0); // retrying can't help
+  await box(page).fill("summarise it");
+  await expect(page.getByRole("button", { name: "Send message" })).toBeDisabled();
+  await page.getByRole("button", { name: "Remove big.pdf" }).click();
+  await expect(page.getByRole("button", { name: "Send message" })).toBeEnabled();
+});
+
+test("5. Space → New chat from a file → the answer uses it", async ({ page }) => {
+  await page.goto("/");
+  await uploadToSpace(page, "claim.docx", "application/vnd.openxmlformats-officedocument.wordprocessingml.document");
+  await page.reload();
+  await page.getByRole("button", { name: "Space" }).first().click();
+  await page.getByRole("button", { name: "Start new chat with claim.docx" }).click();
+  await ask(page, "what is the claim number?");
+  await expect(answer(page)).toContainText("Claim DX-4471");
+});
+
+test("every fixture type is read: PDF, DOCX, XLSX, CSV and an image (OCR)", async ({ page }) => {
+  await page.goto("/");
+  await addFiles(page, ["sample.pdf", "claim.docx", "budget.xlsx", "sales.csv", "scan.png"]);
+  await ask(page, "summarise all of these");
+  const a = answer(page);
+  await expect(a).toContainText("PDF preview works");
+  await expect(a).toContainText("Claim DX-4471");
+  await expect(a).toContainText("Rent");
+  await expect(a).toContainText("North");
+  await expect(a).toContainText("Registration"); // read from the image by OCR
+  await expect(a).toContainText("7731"); // (OCR may read the 0 in "MH02" as an O)
+});
