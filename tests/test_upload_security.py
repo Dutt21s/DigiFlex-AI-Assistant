@@ -272,6 +272,34 @@ class DownloadTest(ApiTestBase):
         with self.assertRaises(FileNotFoundError):
             safe_paths.resolve_inside(GENERATED_DIR, os.path.join("..", "api.py"))
 
+    # ---------- DFX-68: previews ----------
+
+    def test_generated_preview(self):
+        import zipfile
+        with zipfile.ZipFile(os.path.join(GENERATED_DIR, "bundle.zip"), "w") as zf:
+            zf.writestr("readme.txt", "hello")
+        r = self.client.get("/api/generated/bundle.zip/preview")
+        self.assertEqual(r.status_code, 200)
+        self.assertTrue(r.headers["content-type"].startswith("text/html"))
+        self.assertIn("default-src 'none'", r.headers["content-security-policy"])
+        self.assertIn(b"readme.txt", r.content)
+
+    def test_generated_preview_corrupt_and_unsupported(self):
+        with open(os.path.join(GENERATED_DIR, "broken.docx"), "wb") as f:
+            f.write(b"not a docx")
+        r = self.client.get("/api/generated/broken.docx/preview")
+        self.assertEqual(r.status_code, 422)
+        self.assertIn(b"could not be read", r.content)
+        with open(os.path.join(GENERATED_DIR, "out.pdf"), "wb") as f:
+            f.write(b"%PDF-1.4")
+        self.assertEqual(self.client.get("/api/generated/out.pdf/preview").status_code, 415)
+
+    def test_generated_preview_refuses_anything_outside(self):
+        for name in ("..%5Capi.py", "..%2Fapi.py", "%2e%2e", "%2e%2e%2fapi.py", "%2Fetc%2Fpasswd", "missing.docx"):
+            r = self.client.get(f"/api/generated/{name}/preview")
+            self.assertEqual(r.status_code, 404, name)
+            self.assertNotIn(b"real app", r.content)
+
 
 class LookupTest(ApiTestBase):
     def test_delete_tampered_row_keeps_outside_file(self):
