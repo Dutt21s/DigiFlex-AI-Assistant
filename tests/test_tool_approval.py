@@ -29,6 +29,7 @@ class ScriptedLLM(BaseChatModel):
     """Returns queued AIMessages in order; records the tool names bound for each call."""
     script: list = []
     bound_history: list = []
+    input_history: list = []  # the messages sent on each call (DFX-10 tests)
     _bound: list = []
 
     @property
@@ -41,6 +42,7 @@ class ScriptedLLM(BaseChatModel):
 
     def _generate(self, messages, stop=None, run_manager=None, **kwargs):
         self.bound_history.append(list(self._bound))
+        self.input_history.append(list(messages))
         self._bound = []
         msg = self.script.pop(0) if self.script else AIMessage(content="final answer")
         return ChatResult(generations=[ChatGeneration(message=msg)])
