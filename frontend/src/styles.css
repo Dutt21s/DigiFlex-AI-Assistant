@@ -1152,122 +1152,20 @@ textarea { width: 100%; resize: vertical; }
 .lp-send-btn:disabled { opacity: 0.35; cursor: not-allowed; }
 
 /* Attach popover */
-.lp-attach-wrap {
-  position: relative;
-}
 
-.lp-attach-popover {
-  position: absolute;
-  bottom: calc(100% + 8px);
-  left: 0;
-  width: 300px;
-  background: white;
-  border: 1px solid #dde3d8;
-  border-radius: 12px;
-  box-shadow: 0 8px 24px rgba(0,0,0,0.12);
-  z-index: 50;
-  overflow: hidden;
-}
 
-.lp-attach-header {
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  padding: 10px 12px 0;
-  gap: 8px;
-}
 
-.lp-attach-tabs {
-  display: flex;
-  gap: 4px;
-  flex: 1;
-}
 
-.lp-attach-tab {
-  flex: 1;
-  background: #f4f7f1;
-  border: 1px solid #e0e6da;
-  border-radius: 7px;
-  padding: 6px 4px;
-  font-size: 11px;
-  font-weight: 500;
-  color: #4a6456;
-  cursor: pointer;
-  font-family: inherit;
-  transition: background 0.1s, border-color 0.1s;
-}
 
-.lp-attach-tab:hover { background: #ebf1e5; }
 
-.lp-attach-tab-active {
-  background: white;
-  border-color: #284a3c;
-  color: #182c24;
-  font-weight: 600;
-}
 
-.lp-attach-close {
-  background: transparent;
-  border: none;
-  color: #7a9080;
-  cursor: pointer;
-  padding: 4px;
-  display: flex;
-  border-radius: 5px;
-}
 
-.lp-attach-close:hover { background: #f0f4ed; color: #182c24; }
 
-.lp-attach-body {
-  padding: 10px 12px 12px;
-  display: flex;
-  flex-direction: column;
-  gap: 6px;
-  max-height: 200px;
-  overflow-y: auto;
-}
 
-.lp-attach-pick-btn {
-  width: 100%;
-  background: #284a3c;
-  color: white;
-  border: none;
-  border-radius: 8px;
-  padding: 9px 14px;
-  font-size: 13px;
-  font-weight: 600;
-  font-family: inherit;
-  cursor: pointer;
-  transition: background 0.12s;
-}
 
-.lp-attach-pick-btn:hover { background: #1f3a2e; }
 
-.lp-attach-hint {
-  font-size: 11px;
-  color: #7a9080;
-  margin: 0;
-  text-align: center;
-}
 
-.lp-attach-file-btn {
-  width: 100%;
-  text-align: left;
-  background: transparent;
-  border: 1px solid #e8ece3;
-  border-radius: 7px;
-  padding: 8px 10px;
-  font-size: 12.5px;
-  font-family: inherit;
-  color: #2d4a3e;
-  cursor: pointer;
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
-  transition: background 0.1s;
-}
 
-.lp-attach-file-btn:hover { background: #f4f7f1; }
 
 /* Section headers */
 .lp-section-header {
@@ -1968,3 +1866,27 @@ a.activity-item-title:hover { text-decoration: underline; }
 @media (max-width: 420px) { .attachment-chip-name { max-width: 150px; } }
 .chat-message.user .attachment-chips { margin-bottom: 8px; }
 .chat-message.user .attachment-chip { padding-right: 10px; background: rgba(255,255,255,0.7); }
+
+/* ---- Composer files: "+" button, tray, drop target (DFX-100 / DFX-101) ---- */
+.add-files-button { display: inline-flex; align-items: center; justify-content: center; width: 36px; height: 36px; padding: 0; border: 1px solid #dfe6d8; border-radius: 10px; background: transparent; color: #345444; cursor: pointer; }
+.add-files-button:hover:not(:disabled) { background: #f1f5ec; border-color: #adc98a; }
+.add-files-button:focus-visible { outline: 2px solid #345444; outline-offset: 2px; }
+.add-files-button:disabled { opacity: 0.4; cursor: not-allowed; }
+.attachment-tray .attachment-chip { position: relative; overflow: hidden; padding: 6px 6px 6px 10px; max-width: 260px; }
+.attachment-chip-text { display: flex; flex-direction: column; min-width: 0; line-height: 1.25; }
+.attachment-chip-status { font-size: 11px; color: #5b6f63; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; max-width: 200px; }
+.attachment-chip-action { display: inline-flex; align-items: center; justify-content: center; width: 22px; height: 22px; padding: 0; border: 0; border-radius: 6px; background: transparent; color: #5b6f63; cursor: pointer; flex-shrink: 0; }
+.attachment-chip-action:hover { background: #e2eadb; color: #182c24; }
+.attachment-chip-action:focus-visible { outline: 2px solid #345444; outline-offset: 1px; }
+.attachment-chip-progress { position: absolute; left: 0; right: 0; bottom: 0; height: 3px; background: #e2eadb; }
+.attachment-chip-progress > span { display: block; height: 100%; background: #345444; transition: width 0.2s ease; }
+.attachment-chip-failed { border-color: #e6b7ad; background: #fdf2ef; color: #8a2d1b; }
+.attachment-chip-failed .attachment-chip-status { color: #8a2d1b; }
+.attachment-chip-warning { border-color: #ead9a6; background: #fdf8ea; }
+.attachment-chip-warning .attachment-chip-status { color: #7a5a08; }
+.composer-input.is-dragging, .lp-composer.is-dragging { outline: 2px dashed #345444; outline-offset: 2px; background: #f4f8ef; }
+.lp-composer .attachment-tray { margin: 0; }
+.attachment-chip-failed .attachment-chip-status { white-space: normal; display: -webkit-box; -webkit-line-clamp: 2; -webkit-box-orient: vertical; }
+@media (max-width: 420px) {
+  .attachment-tray .attachment-chip { max-width: 100%; }
+}

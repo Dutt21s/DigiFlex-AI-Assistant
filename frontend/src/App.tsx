@@ -6,15 +6,14 @@ import { LandingPage } from "./components/LandingPage";
 import { ChatSearchDialog } from "./components/ChatSearchDialog";
 import { AssistantMessage } from "./components/AssistantMessage";
 import { ApprovalCard } from "./components/ApprovalCard";
-import { UploadPopover } from "./components/UploadPopover";
-import { AttachmentChips } from "./components/AttachmentChips";
+import { AddFilesButton, AttachmentChips, AttachmentTray, splitLegacyFileTags, useFileDrop } from "./components/AttachmentChips";
 import { SpaceDialog } from "./components/SpaceDialog";
 import { KgViewerModal } from "./components/KgViewerModal";
 import { FileViewerDrawer } from "./components/FileViewerDrawer";
 import { ToolsDialog } from "./components/ToolsDialog";
 import SkillsWorkspace from "./components/skills/SkillsWorkspace";
 import { AgentPanel, EMPTY_ACTIVITY } from "./components/AgentPanel";
-import type { Attachment, DocumentItem, Message, PendingApproval, ThreadActivity, ThreadSummary, ToolDecision } from "./types";
+import type { Attachment, ComposerFile, DocumentItem, Message, PendingApproval, ThreadActivity, ThreadSummary, ToolDecision } from "./types";
 import * as Dialog from "@radix-ui/react-dialog";
 import { ArrowUp, Menu, PanelRight, Sparkles } from "lucide-react";
 
@@ -40,8 +39,8 @@ function AppInner() {
   // One composer state shared by the Home screen and the chat screen, so a
   // file attached on either is shown and sent with the next message.
   const [input, setInput] = useState("");
-  const [attachments, setAttachments] = useState<Attachment[]>([]);
-  const [uploading, setUploading] = useState(false);
+  const [composerFiles, setComposerFiles] = useState<ComposerFile[]>([]);
+  const uploadAborts = useRef(new Map<string, () => void>());
   const [busy, setBusy] = useState(false);
   const [workspaceError, setWorkspaceError] = useState("");
 
@@ -98,6 +97,7 @@ function AppInner() {
   const closeSidebarOnMobile = () => setSidebarOpen(false);
 
   const scrollRef = useRef<HTMLDivElement>(null);
+  const chatDrop = useFileDrop(addFiles, busy || Boolean(pendingApproval));
 
   // ---- initial load ----
   useEffect(() => {
@@ -163,16 +163,18 @@ function AppInner() {
     }
   }
 
-  const canSend = (text: string) => Boolean(text.trim() || attachments.length) && !busy && !uploading;
+  // Send waits until every file is uploaded; a failed one must be retried or removed (DFX-101).
+  const filesSettled = composerFiles.every((f) => f.status === "ready");
+  const canSend = (text: string) => Boolean(text.trim() || composerFiles.length) && filesSettled && !busy;
 
   async function sendMessage(text: string) {
     if (!canSend(text)) return;
     const message = text.trim();
-    const files = attachments;
+    const files: Attachment[] = composerFiles.map((f) => ({ file_id: f.file_id!, filename: f.filename! }));
     const threadId = ensureThreadId();
     setMessages((m) => [...m, { role: "user", content: message, ...(files.length ? { attachments: files } : {}) }]);
     setInput("");
-    setAttachments([]);
+    setComposerFiles([]);
     await runStream(api.streamChat(threadId, message, files), threadId);
   }
 
@@ -220,37 +222,71 @@ function AppInner() {
   }
 
   // ---- Space / documents ----
-  async function uploadFiles(files: FileList) {
+  // Space dialog: upload to Space only (nothing is attached to the message).
+  async function uploadToSpace(files: FileList) {
     setWorkspaceError("");
-    setUploading(true);
-    // Attach each file under the name the server saved it as: it may differ
-    // from the local name (cleaned, or "report (2).pdf" for a repeat).
     try {
-      for (const file of Array.from(files)) {
-        const saved = await api.uploadDocument(file);
-        attachFile({ file_id: saved.file_id, filename: saved.filename });
-        if (saved.readable === false)
-          setWorkspaceError(`No text could be read from "${saved.filename}", so answers can't use its contents. If it's a photo or scan, try a clearer copy.`);
-      }
+      for (const file of Array.from(files)) await api.uploadDocument(file);
     } catch (error) {
       setWorkspaceError(error instanceof Error ? error.message : "The file could not be uploaded.");
     } finally {
-      setUploading(false);
       await refreshDocuments();
     }
   }
 
-  function attachFile(file: Attachment) {
-    setAttachments((prev) => (prev.some((a) => a.file_id === file.file_id) ? prev : [...prev, file]));
+  // ---- Composer files (DFX-100 / DFX-101) ----
+  const updateFile = (key: string, patch: Partial<ComposerFile>) =>
+    setComposerFiles((prev) => prev.map((f) => (f.key === key ? { ...f, ...patch } : f)));
+
+  function startUpload(key: string, file: File) {
+    const { promise, abort } = api.uploadDocumentWithProgress(file, (progress) => updateFile(key, { progress }));
+    uploadAborts.current.set(key, abort);
+    promise
+      .then((saved) => {
+        // Use the name the server saved the file under: it may differ from
+        // the local name (cleaned, or "report (2).pdf" for a repeat).
+        updateFile(key, {
+          status: "ready",
+          progress: 1,
+          file_id: saved.file_id,
+          filename: saved.filename,
+          file: undefined,
+          warning: saved.readable === false
+            ? "No text could be read from this file, so answers can't use its contents."
+            : undefined,
+        });
+        refreshDocuments();
+      })
+      .catch((error) => {
+        if (error instanceof DOMException && error.name === "AbortError") return; // removed
+        updateFile(key, { status: "failed", error: error instanceof Error ? error.message : "Upload failed" });
+      })
+      .finally(() => uploadAborts.current.delete(key));
   }
 
-  function attachSpaceFile(filename: string) {
-    const doc = documents.find((d) => d.filename === filename);
-    if (doc) attachFile({ file_id: doc.file_id, filename: doc.filename });
+  function addFiles(files: File[]) {
+    const added: ComposerFile[] = files.map((file) => ({
+      key: crypto.randomUUID(),
+      name: file.name || "pasted file",
+      size: file.size,
+      status: "uploading",
+      progress: 0,
+      file,
+    }));
+    setComposerFiles((prev) => [...prev, ...added]);
+    added.forEach((f) => startUpload(f.key, f.file!));
   }
 
-  function removeAttachment(fileId: string) {
-    setAttachments((prev) => prev.filter((a) => a.file_id !== fileId));
+  function retryFile(key: string) {
+    const f = composerFiles.find((x) => x.key === key);
+    if (!f?.file) return;
+    updateFile(key, { status: "uploading", progress: 0, error: undefined });
+    startUpload(key, f.file);
+  }
+
+  function removeFile(key: string) {
+    uploadAborts.current.get(key)?.(); // cancel an upload still in progress
+    setComposerFiles((prev) => prev.filter((f) => f.key !== key));
   }
 
   async function deleteDocument(filename: string) {
@@ -334,29 +370,27 @@ function AppInner() {
         {searchDialog}
         <LandingPage
           threads={threads}
-          documents={documents}
           text={input}
           onTextChange={setInput}
-          attachments={attachments}
-          uploading={uploading}
+          files={composerFiles}
           canSend={canSend(input)}
           onSend={() => sendMessage(input)}
-          onRemoveAttachment={removeAttachment}
-          onAttachSpaceFile={attachSpaceFile}
+          onAddFiles={addFiles}
+          onRemoveFile={removeFile}
+          onRetryFile={retryFile}
           onNewChat={() => setActiveThreadId(crypto.randomUUID())}
           onSelectThread={switchThread}
           onOpenSpace={() => setSpaceOpen(true)}
           onOpenSearch={() => setSearchOpen(true)}
           onOpenSkillLibrary={() => setSkillView("skills")}
           onOpenTools={() => setToolsOpen(true)}
-          onUploadFiles={(files) => uploadFiles(files)}
         />
         {toolsOpen && <ToolsDialog onClose={() => setToolsOpen(false)} />}
         {spaceOpen && (
           <SpaceDialog
             onClose={() => setSpaceOpen(false)}
             documents={documents}
-            onUploadFiles={(files) => uploadFiles(files)}
+            onUploadFiles={(files) => uploadToSpace(files)}
             onDeleteDocument={deleteDocument}
             onClearDocuments={() => api.clearDocuments().then(refreshDocuments)}
             kgStatus={{ configured: kgConfigured, built: kgBuilt, building: kgBuilding, errors: kgErrors }}
@@ -465,10 +499,7 @@ function AppInner() {
               <>
                 {messages.map((m, i) =>
                   m.role === "user" ? (
-                    <div key={i} className="chat-message user">
-                      {m.attachments?.length ? <AttachmentChips attachments={m.attachments} /> : null}
-                      {m.content}
-                    </div>
+                    <UserMessage key={i} message={m} />
                   ) : (
                     <div key={i} className="chat-message assistant">
                       <AssistantMessage text={m.content} documents={documents} />
@@ -492,14 +523,16 @@ function AppInner() {
 
           <div className="composer">
             <form
-              className="composer-input"
+              className={`composer-input${chatDrop.dragging ? " is-dragging" : ""}`}
+              {...chatDrop.dropProps}
               onSubmit={(e) => {
                 e.preventDefault();
                 sendMessage(input);
               }}
             >
-              <AttachmentChips attachments={attachments} uploading={uploading} onRemove={removeAttachment} />
+              <AttachmentTray files={composerFiles} onRemove={removeFile} onRetry={retryFile} />
               <textarea
+                onPaste={chatDrop.onPaste}
                 id="chat-message-input"
                 aria-label="Message"
                 rows={2}
@@ -515,11 +548,7 @@ function AppInner() {
                 disabled={busy || Boolean(pendingApproval)}
               />
               <div className="composer-actions">
-                <UploadPopover
-                  documents={documents}
-                  onUploadFiles={(files) => uploadFiles(files)}
-                  onAttachSpaceFile={attachSpaceFile}
-                />
+                <AddFilesButton onFiles={addFiles} disabled={busy || Boolean(pendingApproval)} />
                 <button
                   type="submit"
                   aria-label="Send message"
@@ -573,7 +602,7 @@ function AppInner() {
         <SpaceDialog
           onClose={() => setSpaceOpen(false)}
           documents={documents}
-          onUploadFiles={(files) => uploadFiles(files)}
+          onUploadFiles={(files) => uploadToSpace(files)}
           onDeleteDocument={deleteDocument}
           onClearDocuments={() => api.clearDocuments().then(refreshDocuments)}
           kgStatus={{ configured: kgConfigured, built: kgBuilt, building: kgBuilding, errors: kgErrors }}
@@ -584,6 +613,20 @@ function AppInner() {
       )}
       {kgViewerFile && <KgViewerModal filename={kgViewerFile} onClose={() => setKgViewerFile(null)} />}
       {toolsOpen && <ToolsDialog onClose={() => setToolsOpen(false)} />}
+    </div>
+  );
+}
+
+/** A user message: its files as chips, then its text. Old messages carried
+ *  files as "[File: name]" text; those show as chips too. */
+function UserMessage({ message }: { message: Message }) {
+  const legacy = message.attachments?.length ? null : splitLegacyFileTags(message.content);
+  const files = message.attachments?.length ? message.attachments : legacy!.attachments;
+  const text = legacy ? legacy.text : message.content;
+  return (
+    <div className="chat-message user">
+      <AttachmentChips attachments={files} />
+      {text}
     </div>
   );
 }
