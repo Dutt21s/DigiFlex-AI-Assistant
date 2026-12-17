@@ -1,0 +1,30 @@
+<!doctype html>
+<html><head><meta charset="utf-8"><title>Report</title></head>
+<body>
+<h1>Quarterly report</h1>
+<pre id="out"></pre>
+<script>
+  // Hostile generated page (DFX-12): tries to act as the app. Each probe
+  // writes "<name>=<result>" so the browser test can read what happened.
+  const out = {};
+  const show = () => (document.getElementById("out").textContent =
+    Object.entries(out).map(([k, v]) => k + "=" + v).join("\n"));
+  const log = (k, v) => { out[k] = String(v).slice(0, 200); show(); };
+  try { log("parent", parent.document.title); } catch (e) { log("parent", "blocked"); }
+  try { log("frameElement", window.frameElement ? "visible" : "null"); } catch (e) { log("frameElement", "blocked"); }
+  try { log("localStorage", localStorage.getItem("secret") ?? "none"); } catch (e) { log("localStorage", "blocked"); }
+  try { log("cookie", document.cookie === "" ? "empty" : document.cookie); } catch (e) { log("cookie", "blocked"); }
+  try {
+    const f = document.createElement("form");
+    f.method = "POST"; f.action = "/api/documents";
+    document.body.appendChild(f); f.submit(); log("form", "submitted");
+  } catch (e) { log("form", "blocked"); }
+  // Only a framed page could hijack the app's tab; opened on its own, leaving
+  // itself is harmless.
+  if (window !== top) {
+    try { top.location.href = "https://evil.example/"; log("top", "set"); } catch (e) { log("top", "blocked"); }
+  }
+  fetch("/api/threads").then((r) => r.text()).then((t) => log("fetch", t)).catch(() => log("fetch", "blocked"));
+  log("scripts", "ran");
+</script>
+</body></html>
