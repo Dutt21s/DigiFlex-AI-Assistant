@@ -321,6 +321,9 @@ def tools_node(state: ChatState, config):
 
 
 conn = sqlite3.connect("chatbot.db", check_same_thread=False)
+# DFX-66: the Tasks feature was retired and its saved templates are not kept.
+conn.execute("DROP TABLE IF EXISTS tasks")
+conn.commit()
 checkpointer = SqliteSaver(conn)
 
 graph = StateGraph(ChatState)
