@@ -59,8 +59,8 @@ body {
 }
 
 /* App Bar — the button before the brand name that expands into the
-   feature menu (Task Library, Space). Those two live here instead of
-   as their own sidebar buttons/sections. */
+   feature menu (Space). It lives here instead of
+   as its own sidebar button/section. */
 .app-bar-wrap { position: relative; flex-shrink: 0; }
 
 .app-bar-menu {
@@ -314,23 +314,6 @@ input[type="text"], input:not([type]), textarea, select, .composer-input input {
   padding: 8px 10px;
   font-family: inherit;
   font-size: 13.5px;
-}
-
-.field-label {
-  display: flex;
-  flex-direction: column;
-  gap: 4px;
-  font-size: 12.5px;
-  color: var(--muted);
-  margin-bottom: 10px;
-}
-
-.checkbox-row {
-  display: flex;
-  align-items: center;
-  gap: 8px;
-  font-size: 13px;
-  margin-bottom: 10px;
 }
 
 /* ---------- Chat ---------- */
@@ -719,30 +702,6 @@ input[type="text"], input:not([type]), textarea, select, .composer-input input {
 .modal-actions { display: flex; gap: 8px; margin-top: 14px; }
 
 textarea { width: 100%; resize: vertical; }
-
-/* ---------- Schema editor ---------- */
-
-.field-row {
-  display: grid;
-  grid-template-columns: 1.2fr 0.8fr 1.6fr auto;
-  gap: 6px;
-  margin-bottom: 6px;
-}
-
-.field-caption { font-size: 12px; color: var(--muted); margin: 10px 0 6px; }
-
-/* ---------- Task library ---------- */
-
-.task-entry {
-  border: 1px solid var(--border);
-  border-radius: 8px;
-  padding: 8px 10px;
-  margin-bottom: 8px;
-}
-
-.task-entry summary { cursor: pointer; font-size: 13.5px; }
-.task-entry-body { margin-top: 10px; font-size: 13px; }
-.task-entry-body ul { padding-left: 18px; }
 
 /* ---------- KG viewer ---------- */
 
@@ -1761,7 +1720,6 @@ textarea { width: 100%; resize: vertical; }
 
 @media (max-width: 720px) {
   .modal, .modal-wide { width: 94vw; padding: 14px 16px; }
-  .field-row { grid-template-columns: 1fr; }
 }
 
 

@@ -5,12 +5,11 @@ import {
   FileText,
   Globe,
   HelpCircle,
-  Image,
+  FilePlus,
   MessageSquare,
   Plus,
   Search,
   Folder,
-  LayoutGrid,
   Lock,
   ChevronDown,
   ChevronRight,
@@ -19,7 +18,8 @@ import {
   User,
   Paperclip,
   X,
-} from "lucide-react";import type { ThreadSummary, DocumentItem, SavedTask } from "../types";
+} from "lucide-react";
+import type { ThreadSummary, DocumentItem } from "../types";
 
 /** Compass rose SVG — decorative illustration matching the Figma design */
 function CompassIllustration() {
@@ -47,16 +47,14 @@ function CompassIllustration() {
   );
 }
 
-type AttachTab = "device" | "space" | "tasks";
+type AttachTab = "device" | "space";
 
 interface LandingPageProps {
   threads: ThreadSummary[];
   documents: DocumentItem[];
-  tasks: SavedTask[];
   onNewChat: (initialMessage?: string) => void;
   onSelectThread: (id: string) => void;
   onOpenSpace: () => void;
-  onOpenTaskLibrary: () => void;
   onOpenSearch: () => void;
   onOpenSkillLibrary: () => void;
   onOpenTools: () => void;
@@ -79,22 +77,20 @@ const TOOL_CARDS = [
     prompt: "Analyze my files and ",
   },
   {
-    label: "Create a task",
-    description: "Build a reusable workflow.",
-    icon: <Image size={15} />,
+    label: "Create a file",
+    description: "Draft a PDF, doc, sheet or deck.",
+    icon: <FilePlus size={15} />,
     iconBg: "#f2e9da",
-    prompt: "Create a task for ",
+    prompt: "Create a document that ",
   },
 ];
 
 export function LandingPage({
   threads,
   documents,
-  tasks,
   onNewChat,
   onSelectThread,
   onOpenSpace,
-  onOpenTaskLibrary,
   onOpenSearch,
   onOpenSkillLibrary,
   onOpenTools,
@@ -159,10 +155,6 @@ export function LandingPage({
             <button className="lp-nav-item" onClick={onOpenSpace}>
               <div className="lp-nav-icon"><Folder size={13} /></div>
               <span>Space</span>
-            </button>
-            <button className="lp-nav-item" onClick={onOpenTaskLibrary}>
-              <div className="lp-nav-icon"><LayoutGrid size={13} /></div>
-              <span>Task Library</span>
             </button>
             <button className="lp-nav-item" onClick={onOpenSkillLibrary}>
               <div className="lp-nav-icon"><Sparkles size={13} /></div>
@@ -287,13 +279,13 @@ export function LandingPage({
                         {/* Popover header */}
                         <div className="lp-attach-header">
                           <div className="lp-attach-tabs">
-                            {(["device", "space", "tasks"] as AttachTab[]).map((t) => (
+                            {(["device", "space"] as AttachTab[]).map((t) => (
                               <button
                                 key={t}
                                 className={`lp-attach-tab ${attachTab === t ? "lp-attach-tab-active" : ""}`}
                                 onClick={() => setAttachTab(t)}
                               >
-                                {t === "device" ? "💻 Device" : t === "space" ? "🗂️ Space" : "🏷️ Tasks"}
+                                {t === "device" ? "💻 Device" : "🗂️ Space"}
                               </button>
                             ))}
                           </div>
@@ -350,28 +342,6 @@ export function LandingPage({
                           </div>
                         )}
 
-                        {/* Tasks tab */}
-                        {attachTab === "tasks" && (
-                          <div className="lp-attach-body">
-                            {tasks.length === 0 ? (
-                              <p className="lp-attach-hint">No saved tasks yet.</p>
-                            ) : (
-                              tasks.map((t) => (
-                                <button
-                                  key={t.name}
-                                  className="lp-attach-file-btn"
-                                  onClick={() => {
-                                    setText(`#${t.name} `);
-                                    setAttachOpen(false);
-                                    textareaRef.current?.focus();
-                                  }}
-                                >
-                                  #{t.name} — {t.summary}
-                                </button>
-                              ))
-                            )}
-                          </div>
-                        )}
                       </div>
                     )}
                   </div>

@@ -1,9 +1,8 @@
 """
 Agent Skills Framework — backend.
 
-Kept entirely separate from tasks_backend.py by design: Tasks remain
-untouched (explicitly invoked via #task-name, no auto-routing). Skills are
-a distinct platform capability — semantically auto-routed, backed by a
+Skills are a distinct platform capability — semantically auto-routed,
+explicitly invocable via #slug, backed by a
 SKILL.md file per skill (the canonical, editable source of truth), with
 SQLite used only as an index/cache of metadata, permissions and version
 history.

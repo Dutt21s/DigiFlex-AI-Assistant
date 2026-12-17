@@ -9,12 +9,11 @@ import sqlite3
 
 from shared_backend import llm, title_llm, search_tool, retrieve_documents
 from file_gen_backend import generate_file
-from tasks_backend import run_task, tasks_summary_for_prompt
 import skills_backend
 import tool_policy_backend
 import context_backend
 
-tools = [search_tool, retrieve_documents, run_task, generate_file]
+tools = [search_tool, retrieve_documents, generate_file]
 tools_by_name = {t.name: t for t in tools}
 
 # How each tool is described to the model. Only tools whose policy isn't
@@ -29,13 +28,6 @@ TOOL_PROMPTS = {
         "retrieve_documents — for anything that could be found in files "
         "the user has uploaded (PDFs, Word docs, spreadsheets, slides, "
         "images)."
-    ),
-    "run_task": (
-        "run_task — run a saved, reusable task template by name. Use "
-        "this when the user's request matches one of the saved tasks "
-        "below, or when their message contains an explicit #task-name "
-        "reference (treat that as a direct instruction to run that exact "
-        "task, calling run_task with that name)."
     ),
     "generate_file": (
         "generate_file — create a downloadable file (PDF, DOCX, XLSX, "
@@ -71,8 +63,6 @@ def build_system_prompt(enabled_tools=None) -> SystemMessage:
             "them, say it's disabled and that it can be re-enabled under "
             "Tools & permissions.\n\n"
         )
-    if "run_task" in names:
-        tools_section += f"Saved tasks currently available:\n{tasks_summary_for_prompt()}\n\n"
 
     return SystemMessage(content=(
         f"You are a helpful assistant. Today's date is {today}. "
@@ -328,23 +318,6 @@ def tools_node(state: ChatState, config):
     return {"messages": results}
 
 
-def _trailing_tool_messages(messages) -> list[ToolMessage]:
-    return [m for m in messages[_last_ai_index(messages) + 1:] if isinstance(m, ToolMessage)]
-
-
-def route_after_tools(state: ChatState):
-    # A run_task result is already the final answer — pass it through
-    # verbatim, but only when run_task is the only thing that ran this turn.
-    trailing = _trailing_tool_messages(state["messages"])
-    if trailing and all(m.name == "run_task" and not m.additional_kwargs.get("skipped") for m in trailing):
-        return "task_passthrough"
-    return "chat_node"
-
-
-def task_passthrough_node(state: ChatState):
-    trailing = _trailing_tool_messages(state["messages"])
-    return {"messages": [AIMessage(content="\n\n".join(str(m.content) for m in trailing))]}
-
 
 
 conn = sqlite3.connect("chatbot.db", check_same_thread=False)
@@ -356,7 +329,6 @@ graph.add_node("skill_execution", skill_execution_node)
 graph.add_node("chat_node", chat_node)
 graph.add_node("human_review", human_review_node)
 graph.add_node("tools", tools_node)
-graph.add_node("task_passthrough", task_passthrough_node)
 
 # Every turn enters through the Skill Router first. A confident match
 # (explicit #slug or semantic) short-circuits straight to skill_execution
@@ -367,8 +339,7 @@ graph.add_conditional_edges("skill_router", route_after_skill_router)
 graph.add_edge("skill_execution", END)
 
 graph.add_conditional_edges("chat_node", route_after_chat)
-graph.add_conditional_edges("tools", route_after_tools)
-graph.add_edge("task_passthrough", END)
+graph.add_edge("tools", "chat_node")
 
 chatbot = graph.compile(checkpointer=checkpointer)
 

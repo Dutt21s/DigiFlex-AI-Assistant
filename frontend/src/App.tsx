@@ -7,13 +7,12 @@ import { ChatSearchDialog } from "./components/ChatSearchDialog";
 import { AssistantMessage } from "./components/AssistantMessage";
 import { ApprovalCard } from "./components/ApprovalCard";
 import { UploadPopover } from "./components/UploadPopover";
-import { SaveTaskDialog, TaskLibraryDialog } from "./components/TaskDialogs";
 import { SpaceDialog } from "./components/SpaceDialog";
 import { KgViewerModal } from "./components/KgViewerModal";
 import { ToolsDialog } from "./components/ToolsDialog";
 import SkillsWorkspace from "./components/skills/SkillsWorkspace";
 import { AgentPanel, EMPTY_ACTIVITY } from "./components/AgentPanel";
-import type { DocumentItem, Message, PendingApproval, SavedTask, ThreadActivity, ThreadSummary, ToolDecision } from "./types";
+import type { DocumentItem, Message, PendingApproval, ThreadActivity, ThreadSummary, ToolDecision } from "./types";
 import * as Dialog from "@radix-ui/react-dialog";
 import { ArrowUp, Menu, PanelRight, Sparkles } from "lucide-react";
 
@@ -57,15 +56,12 @@ function AppInner() {
   }, []);
 
   const [documents, setDocuments] = useState<DocumentItem[]>([]);
-  const [tasks, setTasks] = useState<SavedTask[]>([]);
   const [kgConfigured, setKgConfigured] = useState(false);
   const [kgBuilt, setKgBuilt] = useState<Set<string>>(new Set());
   const [kgBuilding, setKgBuilding] = useState<KgBuildingState>({});
   const [kgErrors, setKgErrors] = useState<Record<string, string>>({});
   const [kgViewerFile, setKgViewerFile] = useState<string | null>(null);
 
-  const [taskLibraryOpen, setTaskLibraryOpen] = useState(false);
-  const [taskDraft, setTaskDraft] = useState<any | null>(null);
   const [spaceOpen, setSpaceOpen] = useState(false);
   const [toolsOpen, setToolsOpen] = useState(false);
   const [searchOpen, setSearchOpen] = useState(false);
@@ -100,7 +96,6 @@ function AppInner() {
   useEffect(() => {
     api.getThreads().then(setThreads).catch(() => {});
     api.getDocuments().then(setDocuments).catch(() => {});
-    api.getTasks().then(setTasks).catch(() => {});
     api.getKgConfig().then((c) => setKgConfigured(c.configured)).catch(() => {});
     api.getKgFilenames().then((r) => setKgBuilt(new Set(r.filenames))).catch(() => {});
   }, []);
@@ -111,7 +106,6 @@ function AppInner() {
 
   const refreshThreads = () => api.getThreads().then(setThreads).catch(() => {});
   const refreshDocuments = () => api.getDocuments().then(setDocuments).catch(() => {});
-  const refreshTasks = () => api.getTasks().then(setTasks).catch(() => {});
 
   function ensureThreadId(): string {
     if (activeThreadId) return activeThreadId;
@@ -272,34 +266,6 @@ function AppInner() {
     });
   }
 
-  // ---- Tasks ----
-  async function startSaveTaskFlow(threadId?: string) {
-    const msgs = threadId && threadId !== activeThreadId ? await api.getThreadMessages(threadId) : messages;
-    const lastAssistant = [...msgs].reverse().find((m) => m.role === "assistant");
-    if (!lastAssistant) return;
-    const transcript = msgs.map((m) => `${m.role === "user" ? "User" : "Assistant"}: ${m.content}`).join("\n\n");
-    const draft = await api.draftTask(transcript, lastAssistant.content);
-    setTaskDraft({
-      name: "",
-      summary: draft.summary,
-      instructions: draft.instructions,
-      schema: draft.schema_def,
-    });
-  }
-
-  function editTask(task: SavedTask) {
-    setTaskLibraryOpen(false);
-    setTaskDraft({
-      originalName: task.name,
-      name: task.name,
-      summary: task.summary,
-      instructions: task.instructions,
-      schema: task.schema,
-    });
-  }
-
-  const canSaveTask = messages.some((m) => m.role === "assistant") && !pendingApproval;
-
   const errorNotice = workspaceError ? (
     <div className="workspace-error" role="alert">
       {workspaceError}
@@ -346,22 +312,18 @@ function AppInner() {
         <LandingPage
           threads={threads}
           documents={documents}
-          tasks={tasks}
           onNewChat={(initialMessage?: string) => {
             if (initialMessage) sendMessage(initialMessage);
             else setActiveThreadId(crypto.randomUUID());
           }}
           onSelectThread={switchThread}
           onOpenSpace={() => setSpaceOpen(true)}
-          onOpenTaskLibrary={() => setTaskLibraryOpen(true)}
           onOpenSearch={() => setSearchOpen(true)}
           onOpenSkillLibrary={() => setSkillView("skills")}
           onOpenTools={() => setToolsOpen(true)}
           onUploadFiles={(files) => uploadFiles(files)}
         />
         {toolsOpen && <ToolsDialog onClose={() => setToolsOpen(false)} />}
-        {taskLibraryOpen && <TaskLibraryDialog tasks={tasks} onClose={() => setTaskLibraryOpen(false)} onEdit={editTask} onChanged={refreshTasks} />}
-        {taskDraft && <SaveTaskDialog draft={taskDraft} onClose={() => setTaskDraft(null)} onSaved={() => { setTaskDraft(null); refreshTasks(); }} />}
         {spaceOpen && (
           <SpaceDialog
             onClose={() => setSpaceOpen(false)}
@@ -397,13 +359,10 @@ function AppInner() {
       onSelectThread={switchThread}
       onNewChat={newChat}
       onDeleteThread={deleteThreadHandler}
-      onSaveAsTask={(id) => { closeSidebarOnMobile(); startSaveTaskFlow(id); }}
-      onOpenTaskLibrary={() => { closeSidebarOnMobile(); setTaskLibraryOpen(true); }}
       onOpenSpace={() => { closeSidebarOnMobile(); setSpaceOpen(true); }}
       onOpenSearch={() => setSearchOpen(true)}
       onOpenSkillLibrary={() => setSkillView("skills")}
       onOpenTools={() => { closeSidebarOnMobile(); setToolsOpen(true); }}
-      canSaveTask={canSaveTask}
     />
   );
 
@@ -526,10 +485,8 @@ function AppInner() {
               <div className="composer-actions">
                 <UploadPopover
                   documents={documents}
-                  tasks={tasks}
                   onUploadFiles={(files) => uploadFiles(files)}
                   onAttachSpaceFile={attachSpaceFile}
-                  onPickTask={(name) => setInput(`#${name} `)}
                 />
                 <button
                   type="submit"
@@ -562,12 +519,6 @@ function AppInner() {
         </Dialog.Portal>
       </Dialog.Root>
 
-      {taskLibraryOpen && (
-        <TaskLibraryDialog tasks={tasks} onClose={() => setTaskLibraryOpen(false)} onEdit={editTask} onChanged={refreshTasks} />
-      )}
-      {taskDraft && (
-        <SaveTaskDialog draft={taskDraft} onClose={() => setTaskDraft(null)} onSaved={() => { setTaskDraft(null); refreshTasks(); }} />
-      )}
       {spaceOpen && (
         <SpaceDialog
           onClose={() => setSpaceOpen(false)}

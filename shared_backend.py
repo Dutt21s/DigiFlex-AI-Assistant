@@ -215,8 +215,8 @@ def web_search(query: str) -> str:
     return "\n\n---\n\n".join(formatted)
 
 
-# Kept as `search_tool` so tasks_backend.py and langgraph_backend.py don't
-# need to change their imports.
+# Kept as `search_tool` so langgraph_backend.py doesn't
+# need to change its import.
 search_tool = web_search
 
 

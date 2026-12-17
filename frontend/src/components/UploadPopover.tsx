@@ -2,22 +2,18 @@ import { useRef, useState } from "react";
 import * as Popover from "@radix-ui/react-popover";
 import * as Tabs from "@radix-ui/react-tabs";
 import { Paperclip } from "lucide-react";
-import type { DocumentItem, SavedTask } from "../types";
+import type { DocumentItem } from "../types";
 
-type Tab = "device" | "space" | "tasks";
+type Tab = "device" | "space";
 
 export function UploadPopover({
   documents,
-  tasks,
   onUploadFiles,
   onAttachSpaceFile,
-  onPickTask,
 }: {
   documents: DocumentItem[];
-  tasks: SavedTask[];
   onUploadFiles: (files: FileList) => void;
   onAttachSpaceFile: (filename: string) => void;
-  onPickTask: (name: string) => void;
 }) {
   const [open, setOpen] = useState(false);
   const [tab, setTab] = useState<Tab>("device");
@@ -37,7 +33,7 @@ export function UploadPopover({
             side="top"
             align="start"
             sideOffset={8}
-            aria-label="Attach files or tasks"
+            aria-label="Attach files"
           >
             <Tabs.Root value={tab} onValueChange={(value) => setTab(value as Tab)}>
               <Tabs.List className="tabs" aria-label="Attachment source">
@@ -46,9 +42,6 @@ export function UploadPopover({
                 </Tabs.Trigger>
                 <Tabs.Trigger type="button" value="space" className={tab === "space" ? "active" : ""}>
                   🗂️ From Space
-                </Tabs.Trigger>
-                <Tabs.Trigger type="button" value="tasks" className={tab === "tasks" ? "active" : ""}>
-                  🏷️ Tasks
                 </Tabs.Trigger>
               </Tabs.List>
 
@@ -89,23 +82,6 @@ export function UploadPopover({
                     }}
                   >
                     📄 {d.filename}
-                  </button>
-                ))}
-              </Tabs.Content>
-
-              <Tabs.Content value="tasks" className="tab-body">
-                {tasks.length === 0 && <p className="muted small">No saved tasks yet.</p>}
-                {tasks.map((t) => (
-                  <button
-                    type="button"
-                    key={t.name}
-                    className="btn btn-sm btn-block btn-left"
-                    onClick={() => {
-                      onPickTask(t.name);
-                      setOpen(false);
-                    }}
-                  >
-                    #{t.name} — {t.summary}
                   </button>
                 ))}
               </Tabs.Content>

@@ -5,7 +5,6 @@ import type {
   KgInfo,
   Message,
   PendingApproval,
-  SavedTask,
   Skill,
   ThreadSummary,
   ToolDecision,
@@ -116,37 +115,6 @@ export const getKgFilenames = () => req<{ filenames: string[] }>("/api/kg");
 export const getKg = (filename: string) => req<KgInfo>(`/api/kg/${encodeURIComponent(filename)}`);
 export const deleteKg = (filename: string) =>
   req(`/api/kg/${encodeURIComponent(filename)}`, { method: "DELETE" });
-
-// ---- Tasks ----
-export const getTasks = () => req<SavedTask[]>("/api/tasks");
-export const createTask = (task: {
-  name: string;
-  summary: string;
-  instructions: string;
-  schema_def: any;
-}) =>
-  req("/api/tasks", {
-    method: "POST",
-    headers: { "Content-Type": "application/json" },
-    body: JSON.stringify(task),
-  });
-export const updateTask = (
-  originalName: string,
-  task: { name: string; summary: string; instructions: string; schema_def: any },
-) =>
-  req(`/api/tasks/${encodeURIComponent(originalName)}`, {
-    method: "PUT",
-    headers: { "Content-Type": "application/json" },
-    body: JSON.stringify(task),
-  });
-export const deleteTask = (name: string) =>
-  req(`/api/tasks/${encodeURIComponent(name)}`, { method: "DELETE" });
-export const draftTask = (transcript: string, finalAnswer: string) =>
-  req<{ instructions: string; summary: string; schema_def: any }>("/api/tasks/draft", {
-    method: "POST",
-    headers: { "Content-Type": "application/json" },
-    body: JSON.stringify({ transcript, final_answer: finalAnswer }),
-  });
 
 // ---- Agent Skills ----
 export const getSkills = (params?: { category?: string; status?: string; source?: string }) => {

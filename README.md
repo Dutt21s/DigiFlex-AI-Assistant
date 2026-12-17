@@ -92,13 +92,6 @@ the streamed text and renders them as small numbered badges, collapsing
 adjacent citations for the same claim into one hoverable badge with a
 real arrow-cyclable source list.
 
-**Tasks.** Saving a conversation as a task runs it through two LLM calls:
-one to distill generic, reusable instructions (explicitly stripping
-one-off specifics), one to infer an editable output schema from the final
-answer. Running a task later executes a private, auto-approved mini
-tool-loop (`tasks_backend.execute_task`, capped at `MAX_TASK_STEPS`) and
-formats the result against the saved schema.
-
 **Knowledge Graph.** Documents are chunked, run through an LLM graph
 transformer (OpenAI if `OPENAI_API_KEY` is set — more reliable structured
 output — else Groq), with recursive split-and-retry on chunk failures.

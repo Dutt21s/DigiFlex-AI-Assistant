@@ -1,11 +1,8 @@
 import * as DropdownMenu from "@radix-ui/react-dropdown-menu";
 import {
-  FilePlus,
   FolderOpen,
-  ListChecks,
   MoreVertical,
   Plus,
-  Save,
   Search,
   ShieldCheck,
   Sparkles,
@@ -22,13 +19,10 @@ export function Sidebar({
   onSelectThread,
   onNewChat,
   onDeleteThread,
-  onSaveAsTask,
-  onOpenTaskLibrary,
   onOpenSpace,
   onOpenSearch,
   onOpenSkillLibrary,
   onOpenTools,
-  canSaveTask,
 }: {
   open: boolean;
   onCloseMobile: () => void;
@@ -37,13 +31,10 @@ export function Sidebar({
   onSelectThread: (id: string) => void;
   onNewChat: () => void;
   onDeleteThread: (id: string) => void;
-  onSaveAsTask: (threadId?: string) => void;
-  onOpenTaskLibrary: () => void;
   onOpenSpace: () => void;
   onOpenSearch: () => void;
   onOpenSkillLibrary: () => void;
   onOpenTools: () => void;
-  canSaveTask: boolean;
 }) {
   return (
     <aside className={`sidebar ${open ? "sidebar-open" : ""}`} aria-label="Chat sidebar">
@@ -68,9 +59,6 @@ export function Sidebar({
         <button className="btn btn-ghost btn-left" onClick={onOpenSpace}>
           <FolderOpen size={16} /> Space
         </button>
-        <button className="btn btn-ghost btn-left" onClick={onOpenTaskLibrary}>
-          <ListChecks size={16} /> Task Library
-        </button>
         <button className="btn btn-ghost btn-left" onClick={onOpenSkillLibrary}>
           <Sparkles size={16} /> Skill Library
         </button>
@@ -78,12 +66,6 @@ export function Sidebar({
           <ShieldCheck size={16} /> Tools &amp; permissions
         </button>
       </nav>
-
-      {canSaveTask && (
-        <button className="btn btn-block" onClick={() => onSaveAsTask()}>
-          <Save size={15} /> Save as Task
-        </button>
-      )}
 
       <div className="sidebar-section sidebar-conversations">
         <div className="sidebar-section-head">
@@ -110,9 +92,6 @@ export function Sidebar({
                   </button>
                 </DropdownMenu.Trigger>
                 <DropdownMenu.Content className="thread-menu" align="end" sideOffset={5}>
-                  <DropdownMenu.Item onSelect={() => onSaveAsTask(t.thread_id)}>
-                    <FilePlus size={13} /> Save as Task
-                  </DropdownMenu.Item>
                   <DropdownMenu.Item onSelect={() => onDeleteThread(t.thread_id)}>
                     <Trash2 size={13} /> Delete
                   </DropdownMenu.Item>
