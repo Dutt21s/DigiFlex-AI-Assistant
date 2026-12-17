@@ -19,6 +19,8 @@ from pathlib import Path
 
 from langchain_core.tools import tool
 
+from doc_markdown import parse_markdown
+
 GENERATED_DIR = "generated_files"
 os.makedirs(GENERATED_DIR, exist_ok=True)
 
@@ -43,11 +45,30 @@ def _url(filename: str) -> str:
 
 # ── PDF ──────────────────────────────────────────────────────────────────────
 
+def _pdf_inline(spans) -> str:
+    """ReportLab paragraph markup for formatted spans (text is XML-escaped)."""
+    from xml.sax.saxutils import escape, quoteattr
+    out = []
+    for sp in spans:
+        t = escape(sp.text)
+        if sp.code:
+            t = f'<font face="Courier">{t}</font>'
+        if sp.bold:
+            t = f"<b>{t}</b>"
+        if sp.italic:
+            t = f"<i>{t}</i>"
+        if sp.link and re.match(r"^(https?:|mailto:)", sp.link):
+            t = f'<a href={quoteattr(sp.link)} color="#1a56db"><u>{t}</u></a>'
+        out.append(t)
+    return "".join(out)
+
+
 def _make_pdf(content: str, filename: str) -> str:
+    from reportlab.lib import colors
     from reportlab.lib.pagesizes import A4
     from reportlab.lib.styles import getSampleStyleSheet, ParagraphStyle
     from reportlab.lib.units import cm
-    from reportlab.platypus import Paragraph, SimpleDocTemplate, Spacer
+    from reportlab.platypus import HRFlowable, Paragraph, SimpleDocTemplate, Spacer, Table, TableStyle
 
     fname = _safe_name(filename, ".pdf")
     path = os.path.join(GENERATED_DIR, fname)
@@ -58,29 +79,84 @@ def _make_pdf(content: str, filename: str) -> str:
         topMargin=2.5 * cm, bottomMargin=2.5 * cm,
     )
     styles = getSampleStyleSheet()
-    h1 = ParagraphStyle("H1", parent=styles["Heading1"], fontSize=16, spaceAfter=10)
-    h2 = ParagraphStyle("H2", parent=styles["Heading2"], fontSize=13, spaceAfter=6)
-    body = ParagraphStyle("Body", parent=styles["Normal"], fontSize=11, leading=16, spaceAfter=6)
+    headings = {
+        1: ParagraphStyle("H1", parent=styles["Heading1"], fontSize=18, spaceBefore=6, spaceAfter=10),
+        2: ParagraphStyle("H2", parent=styles["Heading2"], fontSize=14, spaceBefore=10, spaceAfter=6),
+        3: ParagraphStyle("H3", parent=styles["Heading3"], fontSize=12, spaceBefore=8, spaceAfter=4),
+        4: ParagraphStyle("H4", parent=styles["Heading4"], fontSize=11, spaceBefore=6, spaceAfter=4),
+    }
+    body = ParagraphStyle("Body", parent=styles["Normal"], fontSize=11, leading=16, spaceAfter=8)
+    cell = ParagraphStyle("Cell", parent=body, fontSize=10, leading=13, spaceAfter=0)
 
-    story = []
-    for line in content.splitlines():
-        stripped = line.strip()
-        if not stripped:
-            story.append(Spacer(1, 6))
-        elif stripped.startswith("## "):
-            story.append(Paragraph(stripped[3:], h2))
-        elif stripped.startswith("# "):
-            story.append(Paragraph(stripped[2:], h1))
-        else:
-            # Escape XML special chars for ReportLab
-            safe = stripped.replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;")
-            story.append(Paragraph(safe, body))
+    def list_style(level: int) -> ParagraphStyle:
+        indent = 14 + level * 16
+        return ParagraphStyle(f"List{level}", parent=body, leftIndent=indent, bulletIndent=indent - 11, spaceAfter=3)
 
+    story, counters = [], {}
+    for block in parse_markdown(content):
+        if block.kind == "heading":
+            story.append(Paragraph(_pdf_inline(block.spans), headings[block.level]))
+        elif block.kind == "paragraph":
+            story.append(Paragraph(_pdf_inline(block.spans), body))
+        elif block.kind == "bullet":
+            story.append(Paragraph(_pdf_inline(block.spans), list_style(block.level),
+                                   bulletText="•" if block.level % 2 == 0 else "–"))
+        elif block.kind == "number":
+            key = (block.list_id, block.level)
+            # A new parent item restarts the numbering of its sub-list.
+            for k in [k for k in counters if k[0] == block.list_id and k[1] > block.level]:
+                del counters[k]
+            counters[key] = counters.get(key, 0) + 1
+            story.append(Paragraph(_pdf_inline(block.spans), list_style(block.level),
+                                   bulletText=f"{counters[key]}."))
+        elif block.kind == "table":
+            data = [[Paragraph(f"<b>{_pdf_inline(c)}</b>" if r == 0 else _pdf_inline(c), cell) for c in row]
+                    for r, row in enumerate(block.rows)]
+            ncols = len(block.rows[0])
+            table = Table(data, colWidths=[doc.width / ncols] * ncols, repeatRows=1)
+            table.setStyle(TableStyle([
+                ("GRID", (0, 0), (-1, -1), 0.5, colors.HexColor("#bfbfbf")),
+                ("BACKGROUND", (0, 0), (-1, 0), colors.HexColor("#f0f0ee")),
+                ("VALIGN", (0, 0), (-1, -1), "TOP"),
+                ("TOPPADDING", (0, 0), (-1, -1), 4),
+                ("BOTTOMPADDING", (0, 0), (-1, -1), 4),
+            ]))
+            story += [table, Spacer(1, 8)]
+        elif block.kind == "rule":
+            story.append(HRFlowable(width="100%", thickness=0.6, color=colors.HexColor("#cccccc"),
+                                    spaceBefore=6, spaceAfter=10))
+
+    if not story:
+        story.append(Spacer(1, 6))
     doc.build(story)
     return fname
 
 
 # ── DOCX ─────────────────────────────────────────────────────────────────────
+
+def _docx_add_runs(paragraph, spans):
+    from docx.shared import RGBColor
+    for sp in spans:
+        run = paragraph.add_run(sp.text)
+        run.bold = sp.bold or None
+        run.italic = sp.italic or None
+        if sp.code:
+            run.font.name = "Courier New"
+        if sp.link:
+            run.underline = True
+            run.font.color.rgb = RGBColor(0x1A, 0x56, 0xDB)
+
+
+def _docx_restarted_num(doc, style_name: str) -> int:
+    """A fresh numbering instance of a list style, so each separate numbered
+    list in the document starts again at 1."""
+    numbering = doc.part.numbering_part.element
+    style_num_id = doc.styles[style_name].element.pPr.numPr.numId.val
+    abstract_id = numbering.num_having_numId(style_num_id).abstractNumId.val
+    num = numbering.add_num(abstract_id)
+    num.add_lvlOverride(ilvl=0).add_startOverride(1)
+    return num.numId
+
 
 def _make_docx(content: str, filename: str) -> str:
     from docx import Document
@@ -90,18 +166,52 @@ def _make_docx(content: str, filename: str) -> str:
     path = os.path.join(GENERATED_DIR, fname)
 
     doc = Document()
-    for line in content.splitlines():
-        stripped = line.strip()
-        if not stripped:
-            doc.add_paragraph("")
-        elif stripped.startswith("## "):
-            doc.add_heading(stripped[3:], level=2)
-        elif stripped.startswith("# "):
-            doc.add_heading(stripped[2:], level=1)
-        elif stripped.startswith("- ") or stripped.startswith("* "):
-            p = doc.add_paragraph(stripped[2:], style="List Bullet")
-        else:
-            doc.add_paragraph(stripped)
+    # Paragraph spacing comes from the style, not from empty paragraphs.
+    doc.styles["Normal"].paragraph_format.space_after = Pt(8)
+
+    list_nums = {}  # (list_id, level) -> numId
+    for block in parse_markdown(content):
+        if block.kind == "heading":
+            p = doc.add_heading(level=block.level)
+            _docx_add_runs(p, block.spans)
+        elif block.kind == "paragraph":
+            _docx_add_runs(doc.add_paragraph(), block.spans)
+        elif block.kind == "bullet":
+            style = "List Bullet" if block.level == 0 else f"List Bullet {min(block.level + 1, 3)}"
+            _docx_add_runs(doc.add_paragraph(style=style), block.spans)
+        elif block.kind == "number":
+            style = "List Number" if block.level == 0 else f"List Number {min(block.level + 1, 3)}"
+            p = doc.add_paragraph(style=style)
+            key = (block.list_id, block.level)
+            if key not in list_nums:
+                list_nums[key] = _docx_restarted_num(doc, style)
+            # A new parent item restarts its sub-list.
+            for k in [k for k in list_nums if k[0] == block.list_id and k[1] > block.level]:
+                del list_nums[k]
+            p._p.get_or_add_pPr().get_or_add_numPr().get_or_add_numId().val = list_nums[key]
+            _docx_add_runs(p, block.spans)
+        elif block.kind == "table":
+            rows, ncols = block.rows, len(block.rows[0])
+            table = doc.add_table(rows=len(rows), cols=ncols)
+            table.style = "Table Grid"
+            for r, row in enumerate(rows):
+                for c, spans in enumerate(row):
+                    cell_p = table.cell(r, c).paragraphs[0]
+                    if r == 0:
+                        spans = [type(sp)(sp.text, True, sp.italic, sp.code, sp.link) for sp in spans]
+                    _docx_add_runs(cell_p, spans)
+            doc.add_paragraph()
+        elif block.kind == "rule":
+            # A real horizontal rule: a bottom border on an empty paragraph.
+            from docx.oxml import OxmlElement
+            from docx.oxml.ns import qn
+            p = doc.add_paragraph()
+            border = OxmlElement("w:pBdr")
+            bottom = OxmlElement("w:bottom")
+            for k, v in (("w:val", "single"), ("w:sz", "6"), ("w:space", "1"), ("w:color", "BFBFBF")):
+                bottom.set(qn(k), v)
+            border.append(bottom)
+            p._p.get_or_add_pPr().append(border)
 
     doc.save(path)
     return fname
@@ -336,7 +446,12 @@ def generate_file(file_type: str, filename: str, content: str) -> str:
         file_type: One of: pdf, docx, xlsx, pptx, html, csv, txt, zip
         filename:  Suggested filename WITHOUT extension (e.g. "resume", "report_q1")
         content:   The file's content.
-                   • pdf / docx / html / txt: plain text or markdown
+                   • pdf / docx: markdown — # to #### headings, **bold**,
+                     *italic*, `code`, [links](https://…), - bullets and
+                     1. numbered lists (indent 2 spaces to nest), | pipe |
+                     tables with a |---| header separator, and --- rules.
+                     These become real Word/PDF formatting.
+                   • html / txt: plain text or basic markdown
                      (use # for H1, ## for H2, - for bullets)
                    • xlsx: JSON list of dicts (rows) or
                      {"sheets": {"Sheet1": [...]}} for multi-sheet
