@@ -50,6 +50,7 @@ from kg_backend import (
 )
 import skills_backend
 import extract_backend
+import threads_backend
 import file_preview_backend as file_preview
 import tool_policy_backend
 from file_gen_backend import GENERATED_DIR
@@ -227,6 +228,9 @@ def chat_stream(body: ChatMessageIn):
         raise HTTPException(400, "The message is empty.")
     kwargs = {"attachments": files} if files else {}
     set_source_thread([f["filename"] for f in files], body.thread_id)
+    # The chat list is a table now (DFX-13): new chats appear, active ones rise.
+    hint = body.message.strip() or (files[0]["filename"] if files else "")
+    threads_backend.touch(body.thread_id, (hint[:40] + "…") if len(hint) > 40 else hint)
     graph_input = {"messages": [HumanMessage(content=body.message, additional_kwargs=kwargs)]}
     return StreamingResponse(
         _stream_graph_events(graph_input, body.thread_id), media_type="text/event-stream"
@@ -268,6 +272,7 @@ def chat_approve(body: ApproveIn):
         }}
     else:
         decision = _clean_decision(body.action, body.args, body.always)
+    threads_backend.touch(body.thread_id)
     return StreamingResponse(
         _stream_graph_events(Command(resume=decision), body.thread_id),
         media_type="text/event-stream",
@@ -322,10 +327,6 @@ def threads_finalize_title(thread_id: str):
     return {"title": title}
 
 
-class NoteFileIn(BaseModel):
-    filename: str
-
-
 # A markdown link to a generated file. The model sometimes wraps the URL in
 # angle brackets — [text](</api/generated/x.docx>) — so allow those too.
 _GENERATED_LINK_RE = re.compile(r"\[[^\]]+\]\(\s*<?(/api/generated/([^\s)>]+))>?\s*\)")
@@ -358,7 +359,8 @@ def threads_activity(thread_id: str):
                 if fname not in seen_in:
                     seen_in.add(fname)
                     input_files.append(fname)
-            # note-file messages: "📎 Uploaded 'x' to this conversation."
+            # Notes from the retired note-file endpoint (removed in DFX-13):
+            # "📎 Uploaded 'x' to this conversation." in older chats.
             note_match = re.match(r"📎 Uploaded '(.+)' to this conversation\.", m.content or "")
             if note_match:
                 fname = note_match.group(1)
@@ -401,13 +403,6 @@ def threads_activity(thread_id: str):
         "output_files": output_files,
     }
 
-
-
-def threads_note_file(thread_id: str, body: NoteFileIn):
-    note = f"📎 Uploaded '{body.filename}' to this conversation."
-    config = {"configurable": {"thread_id": thread_id}}
-    chatbot.update_state(config, {"messages": [HumanMessage(content=note)]})
-    return {"role": "user", "content": note}
 
 
 # ========== Tools & permissions (DFX-45) ==========
