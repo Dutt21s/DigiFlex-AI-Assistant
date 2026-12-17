@@ -15,6 +15,7 @@ from datetime import datetime, timezone
 from typing import BinaryIO, Optional, Union
 
 from shared_backend import ingest_file as _ingest_file_rag, clear_documents as _clear_vectorstore, UPLOAD_DIR
+import extract_backend
 from safe_paths import UploadTooLarge, check_extension, clean_display_name, max_upload_bytes, stored_path_inside
 
 DOCS_DB_PATH = "chatbot.db"
@@ -109,7 +110,7 @@ def upload_and_register(display_name: str, file_path: str) -> tuple[str, int]:
         except BaseException:
             conn.execute("DELETE FROM documents WHERE filename = ?", (name,))
             conn.commit()
-            _discard(file_path)
+            _discard(file_path, extract_backend.sidecar_path(file_path))
             raise
         conn.execute("UPDATE documents SET rag_chunks = ? WHERE filename = ?", (num_chunks, name))
         conn.commit()
@@ -184,6 +185,7 @@ def remove_document(filename: str):
         return
     if os.path.isfile(row[0]):
         os.remove(row[0])
+    extract_backend.remove_sidecar(row[0])
 
 
 def clear_all_documents():
@@ -201,3 +203,29 @@ def audit_stored_paths() -> list[dict]:
     for d in bad:
         log.warning("Document %r has a stored path outside %s: %r", d["filename"], UPLOAD_DIR, d["file_path"])
     return bad
+
+
+def reindex_unreadable() -> list[str]:
+    """Index documents that produced no text when uploaded, e.g. scanned
+    PDFs before OCR was added (DFX-106). Returns the names now indexed."""
+    fixed = []
+    for d in list_documents():
+        if d["rag_chunks"]:
+            continue
+        path = get_document_path(d["filename"])
+        if path is None:
+            continue
+        try:
+            chunks = _ingest_file_rag(path, source_name=d["filename"])
+        except Exception as e:
+            log.warning("Could not re-index %r: %s", d["filename"], e)
+            continue
+        if chunks:
+            conn = _get_conn()
+            conn.execute("UPDATE documents SET rag_chunks = ? WHERE filename = ?", (chunks, d["filename"]))
+            conn.commit()
+            conn.close()
+            fixed.append(d["filename"])
+    if fixed:
+        log.info("Re-indexed documents that had no text before: %s", ", ".join(fixed))
+    return fixed

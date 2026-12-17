@@ -229,6 +229,8 @@ function AppInner() {
       for (const file of Array.from(files)) {
         const saved = await api.uploadDocument(file);
         attachFile({ file_id: saved.file_id, filename: saved.filename });
+        if (saved.readable === false)
+          setWorkspaceError(`No text could be read from "${saved.filename}", so answers can't use its contents. If it's a photo or scan, try a clearer copy.`);
       }
     } catch (error) {
       setWorkspaceError(error instanceof Error ? error.message : "The file could not be uploaded.");

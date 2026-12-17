@@ -15,6 +15,8 @@ import uuid
 from langchain_core.messages import AIMessage, HumanMessage, SystemMessage
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+# The embeddings model is cached locally; don't ask the Hugging Face Hub.
+os.environ.setdefault("HF_HUB_OFFLINE", "1")
 sys.path.insert(0, ROOT)
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 

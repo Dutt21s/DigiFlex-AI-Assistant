@@ -29,6 +29,8 @@ load_dotenv(os.path.join(ROOT, ".env"))
 CLAIM = "Detailed Intimation (2).docx"
 STORY = "the_kind_king (3).docx"
 RESUME = "resume.txt"
+SCAN = "Registration scan.pdf"  # image-only PDF: needs OCR (DFX-106)
+SHEET = "budget.xlsx"
 
 CLAIM_TEXT = [
     "Detailed Intimation of Motor Claim",
@@ -90,6 +92,16 @@ CASES = [
              must_include_any=[["DX-4471", "claim", "Claim"], ["Aldric", "king", "King"]],
              must_not_include=["Jane Doe"]),
     ]),
+    Case("scanned PDF is read with OCR", [
+        Turn("what is the registration number in this document?", [SCAN],
+             must_include_any=[["MH02", "MH 02"], [f"(📄 {SCAN})"]],
+             must_not_include=["can't read", "cannot read", "Jane Doe"]),
+    ]),
+    Case("spreadsheet totals come from the attached sheet", [
+        Turn("what is the total of the Amount column in the Jan sheet?", [SHEET],
+             must_include_any=[["1,500", "1500"]],
+             must_not_include=["Jane Doe"]),
+    ]),
     Case("unnamed file request uses the attachment, not 'search Space'", [
         Turn("summarise it", [STORY],
              must_include_any=[["Aldric", "Merrow", "granary"]],
@@ -105,6 +117,21 @@ def _write_docx(path, paragraphs):
     for p in paragraphs:
         doc.add_paragraph(p)
     doc.save(path)
+
+
+def _write_scan(path, lines):
+    """A one-page PDF that is only an image of text, like a scanner makes."""
+    from PIL import Image, ImageDraw, ImageFont
+
+    img = Image.new("RGB", (1400, 400), "white")
+    draw = ImageDraw.Draw(img)
+    try:
+        font = ImageFont.truetype("/System/Library/Fonts/Supplemental/Arial.ttf", 48)
+    except OSError:
+        font = ImageFont.load_default(size=48)
+    for i, line in enumerate(lines):
+        draw.text((40, 40 + i * 90), line, fill="black", font=font)
+    img.save(path, "PDF", resolution=150)
 
 
 def main(verbose=False) -> int:
@@ -125,8 +152,12 @@ def main(verbose=False) -> int:
     _write_docx(os.path.join(src, STORY), STORY_TEXT)
     with open(os.path.join(src, RESUME), "w") as f:
         f.write(RESUME_TEXT)
+    _write_scan(os.path.join(src, SCAN), ["VEHICLE REGISTRATION", "Regn. No. MH02 AB 7731", "Owner RAVI KUMAR"])
+    import pandas as pd
+    with pd.ExcelWriter(os.path.join(src, SHEET)) as w:
+        pd.DataFrame({"Item": ["Rent", "Food", "Travel"], "Amount": [1000, 300, 200]}).to_excel(w, sheet_name="Jan", index=False)
     files = {}
-    for name in (RESUME, CLAIM, STORY):
+    for name in (RESUME, CLAIM, STORY, SCAN, SHEET):
         with open(os.path.join(src, name), "rb") as f:
             saved, _ = docs.save_and_register(name, f.read())
         d = docs.find_document(filename=saved)

@@ -102,7 +102,7 @@ export const getDocuments = () => req<DocumentItem[]>("/api/documents");
 export const uploadDocument = (file: File) => {
   const form = new FormData();
   form.append("file", file);
-  return req<{ filename: string; file_id: string; rag_chunks: number }>("/api/documents", {
+  return req<{ filename: string; file_id: string; rag_chunks: number; readable?: boolean }>("/api/documents", {
     method: "POST",
     body: form,
   });
