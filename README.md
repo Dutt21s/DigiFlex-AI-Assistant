@@ -18,6 +18,13 @@ NEO4J_URI=neo4j+s://your-instance.databases.neo4j.io
 NEO4J_USERNAME=neo4j
 NEO4J_PASSWORD=your_neo4j_password
 NEO4J_DATABASE=neo4j
+
+# Optional — context budgets for the chat model (DFX-10). Defaults are
+# model-aware (see MODEL_CONTEXT_BUDGETS in context_backend.py: 64k for
+# gpt-6-luna, 32k otherwise); each tool result is capped at 6k tokens and
+# cut with a visible "[truncated …]" marker.
+CONTEXT_HISTORY_MAX_TOKENS=64000
+CONTEXT_TOOL_RESULT_MAX_TOKENS=6000
 ```
 
 ### 2. Python backend
@@ -113,6 +120,12 @@ types with enough distinct names to be worth checking.
 - **Neo4j "database not found."** Confirm `NEO4J_DATABASE` matches an
   actual database name in your Neo4j instance (Aura Free typically uses
   `neo4j`), and that the instance is running.
+- **Context trimming.** `chat_node` sends the model the system prompt plus
+  as much history as fits the budget above. The latest user message and
+  its tool calls/results are always kept, a tool call is never separated
+  from its result, and an oversized tool result is truncated (with a
+  marker) rather than pushing the question out. Only the model input is
+  truncated; the full result stays in the saved thread.
 - **FAISS has no targeted delete.** Removing a single document from Space
   removes it from the registry and disk, but its embedded chunks remain
   searchable until "Clear all documents" rebuilds the index from scratch.

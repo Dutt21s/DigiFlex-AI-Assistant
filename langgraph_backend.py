@@ -1,8 +1,7 @@
 from langgraph.graph import StateGraph, START, END
 from langgraph.types import interrupt, Command
 from typing import TypedDict, Annotated, Optional, Literal
-from langchain_core.messages import BaseMessage, HumanMessage, AIMessage, SystemMessage, ToolMessage, trim_messages
-from langchain_core.messages.utils import count_tokens_approximately
+from langchain_core.messages import BaseMessage, HumanMessage, AIMessage, SystemMessage, ToolMessage
 from langgraph.checkpoint.sqlite import SqliteSaver
 from langgraph.graph.message import add_messages
 from datetime import datetime
@@ -13,6 +12,7 @@ from file_gen_backend import generate_file
 from tasks_backend import run_task, tasks_summary_for_prompt
 import skills_backend
 import tool_policy_backend
+import context_backend
 
 tools = [search_tool, retrieve_documents, run_task, generate_file]
 tools_by_name = {t.name: t for t in tools}
@@ -97,15 +97,6 @@ def build_system_prompt(enabled_tools=None) -> SystemMessage:
     ))
 
 
-trimmer = trim_messages(
-    max_tokens=4000,
-    strategy="last",
-    token_counter=count_tokens_approximately,
-    include_system=True,
-    start_on="human",
-)
-
-
 class ChatState(TypedDict):
     messages: Annotated[list[BaseMessage], add_messages]
     thread_title: Optional[str]
@@ -162,11 +153,23 @@ def skill_execution_node(state: ChatState, config):
     return {"messages": [ai_msg], "active_skill_id": None, "active_skill_confidence": None, "active_skill_trigger": None}
 
 
+def prepare_model_input(messages, enabled_tools) -> list[BaseMessage]:
+    """System prompt + the history that fits the model's budget (DFX-10):
+    tool results capped with a [truncated] marker, the latest human message
+    and its tool-call/tool-result pairs always kept."""
+    system = build_system_prompt(enabled_tools)
+    history = context_backend.build_model_input(
+        messages,
+        max_tokens=context_backend.history_max_tokens(getattr(llm, "model_name", None)),
+        reserved_tokens=context_backend.count_tokens([system]),
+    )
+    return [system] + history
+
+
 def chat_node(state: ChatState):
-    trimmed_messages = trimmer.invoke(state['messages'])
     enabled = active_tools()
     model = llm.bind_tools(enabled) if enabled else llm
-    response = model.invoke([build_system_prompt(enabled)] + trimmed_messages)
+    response = model.invoke(prepare_model_input(state['messages'], enabled))
     return {"messages": [response]}
 
 
