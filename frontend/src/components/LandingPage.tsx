@@ -20,6 +20,7 @@ import {
   X,
 } from "lucide-react";
 import type { ThreadSummary, DocumentItem } from "../types";
+import { AttachmentChips } from "./AttachmentChips";
 
 /** Compass rose SVG — decorative illustration matching the Figma design */
 function CompassIllustration() {
@@ -52,7 +53,16 @@ type AttachTab = "device" | "space";
 interface LandingPageProps {
   threads: ThreadSummary[];
   documents: DocumentItem[];
-  onNewChat: (initialMessage?: string) => void;
+  /** Composer state lives in App so attachments reach the first message. */
+  text: string;
+  onTextChange: (text: string) => void;
+  attachments: string[];
+  uploading: boolean;
+  canSend: boolean;
+  onSend: () => void;
+  onRemoveAttachment: (filename: string) => void;
+  onAttachSpaceFile: (filename: string) => void;
+  onNewChat: () => void;
   onSelectThread: (id: string) => void;
   onOpenSpace: () => void;
   onOpenSearch: () => void;
@@ -88,6 +98,14 @@ const TOOL_CARDS = [
 export function LandingPage({
   threads,
   documents,
+  text,
+  onTextChange,
+  attachments,
+  uploading,
+  canSend,
+  onSend,
+  onRemoveAttachment,
+  onAttachSpaceFile,
   onNewChat,
   onSelectThread,
   onOpenSpace,
@@ -96,28 +114,25 @@ export function LandingPage({
   onOpenTools,
   onUploadFiles,
 }: LandingPageProps) {
-  const [text, setText] = useState("");
   const [attachOpen, setAttachOpen] = useState(false);
   const [attachTab, setAttachTab] = useState<AttachTab>("device");
   const fileInputRef = useRef<HTMLInputElement>(null);
   const textareaRef = useRef<HTMLTextAreaElement>(null);
 
   function submit() {
-    const val = text.trim();
-    if (!val) return;
-    onNewChat(val);
+    if (canSend) onSend();
   }
 
   /** Auto-grow the textarea up to ~200 px then scroll */
   function handleTextChange(e: React.ChangeEvent<HTMLTextAreaElement>) {
-    setText(e.target.value);
+    onTextChange(e.target.value);
     const el = e.target;
     el.style.height = "auto";
     el.style.height = Math.min(el.scrollHeight, 200) + "px";
   }
 
   function handleKeyDown(e: React.KeyboardEvent<HTMLTextAreaElement>) {
-    if (e.key === "Enter" && !e.shiftKey) {
+    if (e.key === "Enter" && !e.shiftKey && !e.nativeEvent.isComposing) {
       e.preventDefault();
       submit();
     }
@@ -246,10 +261,17 @@ export function LandingPage({
 
             {/* ── Prompt composer ── */}
             <div className="lp-composer">
+              <AttachmentChips
+                attachments={attachments}
+                uploading={uploading}
+                onRemove={onRemoveAttachment}
+              />
+
               {/* Textarea */}
               <textarea
                 ref={textareaRef}
                 className="lp-composer-textarea"
+                aria-label="Message"
                 placeholder="Ask anything or drop a file…"
                 rows={3}
                 value={text}
@@ -331,7 +353,7 @@ export function LandingPage({
                                   key={d.filename}
                                   className="lp-attach-file-btn"
                                   onClick={() => {
-                                    setText((v) => v + (v ? "\n" : "") + `[File: ${d.filename}]`);
+                                    onAttachSpaceFile(d.filename);
                                     setAttachOpen(false);
                                   }}
                                 >
@@ -357,8 +379,9 @@ export function LandingPage({
                   <button
                     className="lp-send-btn"
                     onClick={submit}
-                    disabled={!text.trim()}
+                    disabled={!canSend}
                     title="Send (Enter)"
+                    aria-label="Send message"
                   >
                     <ArrowUp size={16} />
                   </button>
@@ -381,7 +404,7 @@ export function LandingPage({
                     key={card.label}
                     className="lp-tool-card"
                     onClick={() => {
-                      setText(card.prompt);
+                      onTextChange(card.prompt);
                       textareaRef.current?.focus();
                     }}
                   >

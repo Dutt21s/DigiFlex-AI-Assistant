@@ -7,6 +7,7 @@ import { ChatSearchDialog } from "./components/ChatSearchDialog";
 import { AssistantMessage } from "./components/AssistantMessage";
 import { ApprovalCard } from "./components/ApprovalCard";
 import { UploadPopover } from "./components/UploadPopover";
+import { AttachmentChips, composeMessage } from "./components/AttachmentChips";
 import { SpaceDialog } from "./components/SpaceDialog";
 import { KgViewerModal } from "./components/KgViewerModal";
 import { FileViewerDrawer } from "./components/FileViewerDrawer";
@@ -36,7 +37,11 @@ function AppInner() {
   const [status, setStatus] = useState<string | null>(null);
   const [selectedSkill, setSelectedSkill] = useState<string | null>(null);
   const [pendingApproval, setPendingApproval] = useState<PendingApproval | null>(null);
+  // One composer state shared by the Home screen and the chat screen, so a
+  // file attached on either is shown and sent with the next message.
   const [input, setInput] = useState("");
+  const [attachments, setAttachments] = useState<string[]>([]);
+  const [uploading, setUploading] = useState(false);
   const [busy, setBusy] = useState(false);
   const [workspaceError, setWorkspaceError] = useState("");
 
@@ -158,12 +163,16 @@ function AppInner() {
     }
   }
 
+  const canSend = (text: string) => Boolean(text.trim() || attachments.length) && !busy && !uploading;
+
   async function sendMessage(text: string) {
-    if (!text.trim() || busy) return;
+    if (!canSend(text)) return;
+    const message = composeMessage(text, attachments);
     const threadId = ensureThreadId();
-    setMessages((m) => [...m, { role: "user", content: text }]);
+    setMessages((m) => [...m, { role: "user", content: message }]);
     setInput("");
-    await runStream(api.streamChat(threadId, text), threadId);
+    setAttachments([]);
+    await runStream(api.streamChat(threadId, message), threadId);
   }
 
   async function decideApproval(decisions: Record<string, ToolDecision>) {
@@ -212,24 +221,25 @@ function AppInner() {
   // ---- Space / documents ----
   async function uploadFiles(files: FileList) {
     setWorkspaceError("");
-    // Tag each file with the name the server saved it under: it may differ
+    setUploading(true);
+    // Attach each file under the name the server saved it as: it may differ
     // from the local name (cleaned, or "report (2).pdf" for a repeat).
-    const saved: string[] = [];
     try {
-      for (const file of Array.from(files)) saved.push((await api.uploadDocument(file)).filename);
+      for (const file of Array.from(files)) attachFile((await api.uploadDocument(file)).filename);
     } catch (error) {
       setWorkspaceError(error instanceof Error ? error.message : "The file could not be uploaded.");
     } finally {
-      if (saved.length) {
-        const tags = saved.map((name) => `[File: ${name}]`).join(" ");
-        setInput((prev) => (prev.trim() ? `${prev.trim()} ${tags}` : tags));
-      }
+      setUploading(false);
       await refreshDocuments();
     }
   }
 
-  function attachSpaceFile(filename: string) {
-    setInput((prev) => (prev.trim() ? `${prev.trim()} [File: ${filename}]` : `[File: ${filename}]`));
+  function attachFile(filename: string) {
+    setAttachments((prev) => (prev.includes(filename) ? prev : [...prev, filename]));
+  }
+
+  function removeAttachment(filename: string) {
+    setAttachments((prev) => prev.filter((name) => name !== filename));
   }
 
   async function deleteDocument(filename: string) {
@@ -314,10 +324,15 @@ function AppInner() {
         <LandingPage
           threads={threads}
           documents={documents}
-          onNewChat={(initialMessage?: string) => {
-            if (initialMessage) sendMessage(initialMessage);
-            else setActiveThreadId(crypto.randomUUID());
-          }}
+          text={input}
+          onTextChange={setInput}
+          attachments={attachments}
+          uploading={uploading}
+          canSend={canSend(input)}
+          onSend={() => sendMessage(input)}
+          onRemoveAttachment={removeAttachment}
+          onAttachSpaceFile={attachFile}
+          onNewChat={() => setActiveThreadId(crypto.randomUUID())}
           onSelectThread={switchThread}
           onOpenSpace={() => setSpaceOpen(true)}
           onOpenSearch={() => setSearchOpen(true)}
@@ -469,6 +484,7 @@ function AppInner() {
                 sendMessage(input);
               }}
             >
+              <AttachmentChips attachments={attachments} uploading={uploading} onRemove={removeAttachment} />
               <textarea
                 id="chat-message-input"
                 aria-label="Message"
@@ -488,13 +504,13 @@ function AppInner() {
                 <UploadPopover
                   documents={documents}
                   onUploadFiles={(files) => uploadFiles(files)}
-                  onAttachSpaceFile={attachSpaceFile}
+                  onAttachSpaceFile={attachFile}
                 />
                 <button
                   type="submit"
                   aria-label="Send message"
                   className="icon-button send-button"
-                  disabled={!input.trim() || busy || Boolean(pendingApproval)}
+                  disabled={!canSend(input) || Boolean(pendingApproval)}
                 >
                   <ArrowUp size={19} />
                 </button>

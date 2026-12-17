@@ -1954,3 +1954,15 @@ a.activity-item-title:hover { text-decoration: underline; }
 .fv-table { border-collapse: collapse; font-size: 12.5px; width: 100%; }
 .fv-table th, .fv-table td { border: 1px solid var(--border); padding: 6px 8px; text-align: left; white-space: nowrap; }
 .fv-table th { background: var(--panel); font-weight: 500; position: sticky; top: 0; }
+
+/* ---- Composer attachment chips (DFX-98) ---- */
+.attachment-chips { display: flex; flex-wrap: wrap; gap: 6px; margin: 0; padding: 0; list-style: none; }
+.attachment-chip { display: inline-flex; align-items: center; gap: 6px; max-width: 100%; padding: 5px 6px 5px 10px; border: 1px solid #dfe6d8; border-radius: 9px; background: #f4f7f0; color: #24392f; font-size: 12.5px; line-height: 1.3; }
+.attachment-chip-name { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; max-width: 220px; }
+.attachment-chip-remove { display: inline-flex; align-items: center; justify-content: center; width: 20px; height: 20px; padding: 0; border: 0; border-radius: 6px; background: transparent; color: #5b6f63; cursor: pointer; }
+.attachment-chip-remove:hover { background: #e2eadb; color: #182c24; }
+.attachment-chip-pending { padding-right: 10px; color: #5b6f63; }
+.attachment-chip-spin { animation: attachment-spin 1s linear infinite; }
+@keyframes attachment-spin { to { transform: rotate(360deg); } }
+.app-shell .composer-input .attachment-chips { margin-bottom: 10px; }
+@media (max-width: 420px) { .attachment-chip-name { max-width: 150px; } }
