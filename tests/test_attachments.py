@@ -15,6 +15,9 @@ import uuid
 from langchain_core.messages import AIMessage, HumanMessage, SystemMessage
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+# Tests never call OpenAI; a placeholder key lets the client be built
+# without the developer's .env (load_dotenv won't override it).
+os.environ.setdefault("OPENAI_API_KEY", "test-key-not-used")
 # The embeddings model is cached locally; don't ask the Hugging Face Hub.
 os.environ.setdefault("HF_HUB_OFFLINE", "1")
 sys.path.insert(0, ROOT)
@@ -110,8 +113,7 @@ class AttachmentHelpersTest(unittest.TestCase):
 
 class GraphAttachmentTest(unittest.TestCase):
     def setUp(self):
-        if os.path.exists(policy.TOOL_POLICY_DB_PATH):
-            os.remove(policy.TOOL_POLICY_DB_PATH)
+        harness.reset_policy_tables()
         harness.TOOL_RUNS.clear()
         harness.RETRIEVE_SCOPES.clear()
         harness.ATTACHMENT_TEXTS.clear()

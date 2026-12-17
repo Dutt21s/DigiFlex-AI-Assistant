@@ -26,7 +26,7 @@ from langchain_core.messages import AIMessage, HumanMessage, ToolMessage
 from langgraph.types import Command
 from pydantic import BaseModel, ValidationError
 
-from langgraph_backend import chatbot, delete_thread, maybe_generate_title, retrieve_all_threads
+from langgraph_backend import chatbot, delete_thread, ensure_threads_backfilled, maybe_generate_title, retrieve_all_threads
 from documents_backend import (
     audit_stored_paths,
     clear_all_documents,
@@ -51,11 +51,45 @@ from kg_backend import (
 import skills_backend
 import extract_backend
 import threads_backend
+import request_context
 import file_preview_backend as file_preview
 import tool_policy_backend
-from file_gen_backend import GENERATED_DIR
+import storage
 
 app = FastAPI(title="DigiFlex-AI Assistant API")
+
+
+class RequestContextMiddleware:
+    """Runs each request as its user in a workspace (DFX-15): the default
+    user until sign-in exists. With DFX_TRUST_CONTEXT_HEADERS=1 (tests),
+    X-User-Id / X-Workspace-Id pick the user. A pure ASGI middleware, so
+    the context also covers streamed responses."""
+
+    def __init__(self, app):
+        self.app = app
+
+    async def __call__(self, scope, receive, send):
+        if scope["type"] != "http":
+            return await self.app(scope, receive, send)
+        ctx = request_context.DEFAULT
+        if request_context.headers_allowed():
+            headers = {k.decode().lower(): v.decode() for k, v in scope.get("headers", [])}
+            user, workspace = headers.get("x-user-id"), headers.get("x-workspace-id")
+            if user or workspace:
+                try:
+                    ctx = request_context.RequestContext(
+                        user_id=user or request_context.DEFAULT_USER_ID,
+                        workspace_id=workspace or request_context.DEFAULT_WORKSPACE_ID)
+                except ValueError as e:
+                    return await JSONResponse({"detail": str(e)}, status_code=400)(scope, receive, send)
+        token = request_context.set_current(ctx)
+        try:
+            await self.app(scope, receive, send)
+        finally:
+            request_context.reset(token)
+
+
+app.add_middleware(RequestContextMiddleware)
 
 app.add_middleware(
     CORSMiddleware,
@@ -227,10 +261,13 @@ def chat_stream(body: ChatMessageIn):
     if not body.message.strip() and not files:
         raise HTTPException(400, "The message is empty.")
     kwargs = {"attachments": files} if files else {}
-    set_source_thread([f["filename"] for f in files], body.thread_id)
     # The chat list is a table now (DFX-13): new chats appear, active ones rise.
+    # A chat id another user already has is refused (DFX-15).
+    ensure_threads_backfilled()
     hint = body.message.strip() or (files[0]["filename"] if files else "")
-    threads_backend.touch(body.thread_id, (hint[:40] + "…") if len(hint) > 40 else hint)
+    if not threads_backend.touch(body.thread_id, (hint[:40] + "…") if len(hint) > 40 else hint):
+        raise HTTPException(404, "Conversation not found.")
+    set_source_thread([f["filename"] for f in files], body.thread_id)
     graph_input = {"messages": [HumanMessage(content=body.message, additional_kwargs=kwargs)]}
     return StreamingResponse(
         _stream_graph_events(graph_input, body.thread_id), media_type="text/event-stream"
@@ -264,6 +301,7 @@ def _clean_decision(action: Optional[str], args: Optional[dict], always: bool) -
 
 @app.post("/api/chat/approve")
 def chat_approve(body: ApproveIn):
+    _require_thread(body.thread_id)
     if _pending_approval(body.thread_id) is None:
         raise HTTPException(409, "This conversation has no tool call waiting for approval.")
     if body.decisions is not None:
@@ -281,6 +319,14 @@ def chat_approve(body: ApproveIn):
 
 # ========== Threads ==========
 
+def _require_thread(thread_id: str) -> None:
+    """404 unless the chat belongs to the current user (DFX-15). LangGraph's
+    own tables are keyed by thread id only, so this is where they are scoped."""
+    ensure_threads_backfilled()
+    if not threads_backend.owns(thread_id):
+        raise HTTPException(404, "Conversation not found.")
+
+
 @app.get("/api/threads")
 def threads_list():
     return retrieve_all_threads()
@@ -288,12 +334,14 @@ def threads_list():
 
 @app.delete("/api/threads/{thread_id}")
 def threads_delete(thread_id: str):
+    _require_thread(thread_id)
     delete_thread(thread_id)
     return {"ok": True}
 
 
 @app.get("/api/threads/{thread_id}/messages")
 def threads_messages(thread_id: str):
+    _require_thread(thread_id)
     config = {"configurable": {"thread_id": thread_id}}
     state = chatbot.get_state(config)
     messages = state.values.get("messages", []) if state.values else []
@@ -318,11 +366,13 @@ def threads_messages(thread_id: str):
 @app.get("/api/threads/{thread_id}/approval")
 def threads_approval(thread_id: str):
     """Pending tool approval for a thread (so reopening a paused chat shows the card)."""
+    _require_thread(thread_id)
     return _pending_approval(thread_id)
 
 
 @app.post("/api/threads/{thread_id}/finalize-title")
 def threads_finalize_title(thread_id: str):
+    _require_thread(thread_id)
     title = maybe_generate_title(thread_id, force=True)
     return {"title": title}
 
@@ -343,6 +393,7 @@ def _collect_generated_links(content, seen: set, out: list) -> None:
 @app.get("/api/threads/{thread_id}/activity")
 def threads_activity(thread_id: str):
     """Derive activity (skills, tools, input/output files) from stored messages."""
+    _require_thread(thread_id)
     config = {"configurable": {"thread_id": thread_id}}
     state = chatbot.get_state(config)
     messages = state.values.get("messages", []) if state.values else []
@@ -532,7 +583,7 @@ _INLINE_TYPES = {
 @app.get("/api/generated/{filename}")
 def generated_download(filename: str, inline: bool = False):
     try:
-        path = resolve_inside(GENERATED_DIR, filename)
+        path = resolve_inside(storage.generated_dir(), filename)
     except FileNotFoundError:
         raise HTTPException(404, "Generated file not found")
     if not path.is_file():
@@ -562,7 +613,7 @@ def vendor_vis_network():
 def generated_preview(filename: str):
     """Self-contained HTML preview of a generated DOCX/XLSX/PPTX/ZIP (DFX-68)."""
     try:
-        path = resolve_inside(GENERATED_DIR, filename)
+        path = resolve_inside(storage.generated_dir(), filename)
     except FileNotFoundError:
         raise HTTPException(404, "Generated file not found")
     if not path.is_file():

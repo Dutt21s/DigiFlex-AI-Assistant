@@ -37,15 +37,26 @@ from langchain_core.messages import AIMessage, HumanMessage, SystemMessage, Tool
 
 from shared_backend import llm, embeddings, search_tool, retrieve_documents, analyze_data
 import tool_policy_backend
+import db
+import request_context
 
 SKILLS_DB_PATH = "chatbot.db"
 SKILLS_ROOT = "skills"
 PLATFORM_DIR = os.path.join(SKILLS_ROOT, "platform")
-USER_OWNER = "default"  # single implicit user/workspace until real auth exists
-USERS_DIR = os.path.join(SKILLS_ROOT, "users", USER_OWNER)
+USER_OWNER = "default"  # owner of platform skills (the default user, DFX-15)
+USERS_DIR = os.path.join(SKILLS_ROOT, "users", USER_OWNER)  # default user's skills, as before DFX-15
 
 os.makedirs(PLATFORM_DIR, exist_ok=True)
 os.makedirs(USERS_DIR, exist_ok=True)
+
+
+def _users_dir() -> str:
+    """Where the current user's skills live: skills/users/default for the
+    default user (unchanged), skills/users/{workspace}/{user} for others."""
+    ctx = request_context.current()
+    if ctx == request_context.DEFAULT:
+        return USERS_DIR
+    return os.path.join(SKILLS_ROOT, "users", ctx.workspace_id, ctx.user_id)
 
 # The only tools a skill may ever be granted — never arbitrary code, never
 # a tool outside this registry.
@@ -64,61 +75,18 @@ FRONTMATTER_RE = re.compile(r"^---\n(.*?)\n---\n?(.*)$", re.DOTALL)
 # ========== DB ==========
 
 def _get_conn():
-    conn = sqlite3.connect(SKILLS_DB_PATH, check_same_thread=False)
-    conn.execute("""
-        CREATE TABLE IF NOT EXISTS skills (
-            id TEXT PRIMARY KEY,
-            name TEXT NOT NULL,
-            description TEXT NOT NULL,
-            category TEXT NOT NULL,
-            status TEXT NOT NULL,
-            source TEXT NOT NULL,
-            owner TEXT NOT NULL,
-            visibility TEXT NOT NULL,
-            file_path TEXT NOT NULL,
-            current_version INTEGER NOT NULL DEFAULT 0,
-            created_at TEXT NOT NULL,
-            updated_at TEXT NOT NULL
-        )
-    """)
-    conn.execute("""
-        CREATE TABLE IF NOT EXISTS skill_versions (
-            id INTEGER PRIMARY KEY AUTOINCREMENT,
-            skill_id TEXT NOT NULL,
-            version_number INTEGER NOT NULL,
-            content TEXT NOT NULL,
-            published_at TEXT NOT NULL
-        )
-    """)
-    conn.execute("""
-        CREATE TABLE IF NOT EXISTS skill_tool_permissions (
-            skill_id TEXT NOT NULL,
-            tool_name TEXT NOT NULL,
-            PRIMARY KEY (skill_id, tool_name)
-        )
-    """)
-    conn.execute("""
-        CREATE TABLE IF NOT EXISTS skill_knowledge_sources (
-            skill_id TEXT NOT NULL,
-            filename TEXT NOT NULL,
-            PRIMARY KEY (skill_id, filename)
-        )
-    """)
-    conn.execute("""
-        CREATE TABLE IF NOT EXISTS skill_executions (
-            id INTEGER PRIMARY KEY AUTOINCREMENT,
-            skill_id TEXT NOT NULL,
-            skill_version INTEGER,
-            thread_id TEXT,
-            matched_confidence REAL,
-            trigger_type TEXT,
-            status TEXT NOT NULL,
-            error_message TEXT,
-            started_at TEXT NOT NULL,
-            finished_at TEXT
-        )
-    """)
-    return conn
+    # Tables are created by db.py's migrations (DFX-15).
+    return db.connect()
+
+
+def _owner() -> tuple[str, str]:
+    ctx = request_context.current()
+    return ctx.workspace_id, ctx.user_id
+
+
+# Platform skills are shared; a user's own skills are theirs (DFX-15).
+VISIBLE = "(source = 'platform' OR (workspace_id = ? AND user_id = ?))"
+OWNED = "(workspace_id = ? AND user_id = ?)"
 
 
 # ========== Frontmatter model ==========
@@ -178,7 +146,7 @@ def compose_skill_md(meta: dict, body: str) -> str:
 
 
 def _folder_for(source: str, slug: str) -> str:
-    return os.path.join(PLATFORM_DIR, slug) if source == "platform" else os.path.join(USERS_DIR, slug)
+    return os.path.join(PLATFORM_DIR, slug) if source == "platform" else os.path.join(_users_dir(), slug)
 
 
 def _file_path_for(source: str, slug: str) -> str:
@@ -215,7 +183,7 @@ def create_skill(
         "category": category,
         "status": "draft",
         "source": "user",
-        "owner": USER_OWNER,
+        "owner": request_context.current().user_id,
         "visibility": "public",
         "version": 0,
         "tools": tools,
@@ -235,8 +203,9 @@ def create_skill(
     conn = _get_conn()
     conn.execute(
         "INSERT INTO skills (id, name, description, category, status, source, owner, visibility, "
-        "file_path, current_version, created_at, updated_at) VALUES (?,?,?,?,?,?,?,?,?,?,?,?)",
-        (slug, name, description, category, "draft", "user", USER_OWNER, "public", file_path, 0, now, now),
+        "file_path, current_version, created_at, updated_at, workspace_id, user_id) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+        (slug, name, description, category, "draft", "user", request_context.current().user_id, "public",
+         file_path, 0, now, now, *_owner()),
     )
     conn.commit()
     conn.close()
@@ -248,13 +217,13 @@ def _sync_permissions_and_sources(skill_id: str, tools: List[str], knowledge_sou
     conn = _get_conn()
     conn.execute("DELETE FROM skill_tool_permissions WHERE skill_id = ?", (skill_id,))
     conn.executemany(
-        "INSERT INTO skill_tool_permissions (skill_id, tool_name) VALUES (?, ?)",
-        [(skill_id, t) for t in tools],
+        "INSERT INTO skill_tool_permissions (skill_id, tool_name, workspace_id, user_id) VALUES (?, ?, ?, ?)",
+        [(skill_id, t, *_owner()) for t in tools],
     )
     conn.execute("DELETE FROM skill_knowledge_sources WHERE skill_id = ?", (skill_id,))
     conn.executemany(
-        "INSERT INTO skill_knowledge_sources (skill_id, filename) VALUES (?, ?)",
-        [(skill_id, f) for f in knowledge_sources],
+        "INSERT INTO skill_knowledge_sources (skill_id, filename, workspace_id, user_id) VALUES (?, ?, ?, ?)",
+        [(skill_id, f, *_owner()) for f in knowledge_sources],
     )
     conn.commit()
     conn.close()
@@ -264,7 +233,7 @@ def update_skill_content(skill_id: str, raw_markdown: str) -> dict:
     """Overwrites the live (draft) SKILL.md. Does NOT bump the published
     version — call publish_skill() for that. Lets the editor save a draft
     at any time without affecting what's currently live in chat."""
-    row = _get_skill_row(skill_id)
+    row = _get_skill_row(skill_id, for_change=True)
     if row is None:
         raise ValueError(f"No skill '{skill_id}' found.")
     if row["source"] == "platform":
@@ -292,7 +261,7 @@ def update_skill_content(skill_id: str, raw_markdown: str) -> dict:
 
 
 def publish_skill(skill_id: str) -> dict:
-    row = _get_skill_row(skill_id)
+    row = _get_skill_row(skill_id, for_change=True)
     if row is None:
         raise ValueError(f"No skill '{skill_id}' found.")
 
@@ -320,8 +289,8 @@ def publish_skill(skill_id: str) -> dict:
 
     conn = _get_conn()
     conn.execute(
-        "INSERT INTO skill_versions (skill_id, version_number, content, published_at) VALUES (?,?,?,?)",
-        (skill_id, new_version, final_raw, now),
+        "INSERT INTO skill_versions (skill_id, version_number, content, published_at, workspace_id, user_id) VALUES (?,?,?,?,?,?)",
+        (skill_id, new_version, final_raw, now, *_owner()),
     )
     conn.execute(
         "UPDATE skills SET status='published', current_version=?, updated_at=? WHERE id=?",
@@ -335,7 +304,7 @@ def publish_skill(skill_id: str) -> dict:
 
 
 def _set_status(skill_id: str, status: str) -> dict:
-    row = _get_skill_row(skill_id)
+    row = _get_skill_row(skill_id, for_change=True)
     if row is None:
         raise ValueError(f"No skill '{skill_id}' found.")
     with open(row["file_path"], "r", encoding="utf-8") as f:
@@ -362,7 +331,7 @@ def disable_skill(skill_id: str) -> dict:
 def enable_skill(skill_id: str) -> dict:
     """Re-enables a disabled skill back to published (it must have been
     published at least once — i.e. have a version > 0)."""
-    row = _get_skill_row(skill_id)
+    row = _get_skill_row(skill_id, for_change=True)
     if row is None:
         raise ValueError(f"No skill '{skill_id}' found.")
     if row["current_version"] == 0:
@@ -371,7 +340,7 @@ def enable_skill(skill_id: str) -> dict:
 
 
 def rollback_skill(skill_id: str, version_number: int) -> dict:
-    row = _get_skill_row(skill_id)
+    row = _get_skill_row(skill_id, for_change=True)
     if row is None:
         raise ValueError(f"No skill '{skill_id}' found.")
     conn = _get_conn()
@@ -400,7 +369,7 @@ def rollback_skill(skill_id: str, version_number: int) -> dict:
 
 
 def delete_skill(skill_id: str):
-    row = _get_skill_row(skill_id)
+    row = _get_skill_row(skill_id, for_change=True)
     if row is None:
         return
     if row["source"] == "platform":
@@ -420,12 +389,15 @@ def delete_skill(skill_id: str):
 
 # ========== Reads ==========
 
-def _get_skill_row(skill_id: str) -> Optional[dict]:
+def _get_skill_row(skill_id: str, for_change: bool = False) -> Optional[dict]:
+    """The skill if the current user can see it (platform or theirs); with
+    for_change, only if they own it (platform skills belong to the default
+    user)."""
     conn = _get_conn()
     row = conn.execute(
         "SELECT id, name, description, category, status, source, owner, visibility, "
-        "file_path, current_version, created_at, updated_at FROM skills WHERE id = ?",
-        (skill_id,),
+        f"file_path, current_version, created_at, updated_at FROM skills WHERE id = ? AND {OWNED if for_change else VISIBLE}",
+        (skill_id, *_owner()),
     ).fetchone()
     conn.close()
     if row is None:
@@ -438,9 +410,9 @@ def _get_skill_row(skill_id: str) -> Optional[dict]:
 def list_skills(category: Optional[str] = None, status: Optional[str] = None, source: Optional[str] = None) -> list[dict]:
     query = (
         "SELECT id, name, description, category, status, source, owner, visibility, "
-        "current_version, created_at, updated_at FROM skills WHERE 1=1"
+        f"current_version, created_at, updated_at FROM skills WHERE {VISIBLE}"
     )
-    params: list = []
+    params: list = [*_owner()]
     if category:
         query += " AND category = ?"
         params.append(category)
@@ -499,9 +471,9 @@ def get_skill_executions(skill_id: str, limit: int = 20) -> list[dict]:
     conn = _get_conn()
     rows = conn.execute(
         "SELECT id, skill_version, thread_id, matched_confidence, trigger_type, status, "
-        "error_message, started_at, finished_at FROM skill_executions WHERE skill_id = ? "
+        f"error_message, started_at, finished_at FROM skill_executions WHERE skill_id = ? AND {OWNED} "
         "ORDER BY started_at DESC LIMIT ?",
-        (skill_id, limit),
+        (skill_id, *_owner(), limit),
     ).fetchall()
     conn.close()
     cols = ["id", "skill_version", "thread_id", "matched_confidence", "trigger_type", "status",
@@ -514,9 +486,9 @@ def _log_execution(skill_id: str, skill_version: int, thread_id: str, confidence
     conn = _get_conn()
     conn.execute(
         "INSERT INTO skill_executions (skill_id, skill_version, thread_id, matched_confidence, "
-        "trigger_type, status, error_message, started_at, finished_at) VALUES (?,?,?,?,?,?,?,?,?)",
+        "trigger_type, status, error_message, started_at, finished_at, workspace_id, user_id) VALUES (?,?,?,?,?,?,?,?,?,?,?)",
         (skill_id, skill_version, thread_id, confidence, trigger, status, error_message,
-         started_at, datetime.now(timezone.utc).isoformat()),
+         started_at, datetime.now(timezone.utc).isoformat(), *_owner()),
     )
     conn.commit()
     conn.close()
@@ -524,7 +496,10 @@ def _log_execution(skill_id: str, skill_version: int, thread_id: str, confidence
 
 # ========== Semantic routing ==========
 
-_skills_index: list[tuple[str, str, np.ndarray]] = []  # (skill_id, skill_name, normalized vector)
+# (skill_id, skill_name, normalized vector, owner) for every user's published
+# skills; owner is None for platform skills. match_skill keeps the ones the
+# current user can see (DFX-15).
+_skills_index: list[tuple[str, str, np.ndarray, Optional[tuple[str, str]]]] = []
 
 
 def _embed_text(text: str) -> np.ndarray:
@@ -535,15 +510,23 @@ def _embed_text(text: str) -> np.ndarray:
 
 def rebuild_skills_index():
     global _skills_index
-    published = list_skills(status="published")
+    conn = _get_conn()
+    published = conn.execute(
+        "SELECT id, source, workspace_id, user_id FROM skills WHERE status = 'published'"
+    ).fetchall()
+    conn.close()
     index = []
-    for s in published:
-        detail = get_skill(s["id"])
+    for skill_id, source, workspace_id, user_id in published:
+        owner = None if source == "platform" else (workspace_id, user_id)
+        with request_context.use(request_context.RequestContext(user_id=user_id, workspace_id=workspace_id)):
+            detail = get_skill(skill_id)
+        if detail is None:
+            continue
         text_parts = [detail["name"], detail["description"]] + detail.get("example_prompts", [])
         text = ". ".join(p for p in text_parts if p)
         if not text.strip():
             continue
-        index.append((s["id"], s["name"], _embed_text(text)))
+        index.append((skill_id, detail["name"], _embed_text(text), owner))
     _skills_index = index
 
 
@@ -566,7 +549,10 @@ def match_skill(user_text: str) -> Optional[tuple[str, float, str]]:
 
     query_vec = _embed_text(user_text)
     best_id, best_name, best_score = None, None, -1.0
-    for skill_id, skill_name, vec in _skills_index:
+    me = _owner()
+    for skill_id, skill_name, vec, owner in _skills_index:
+        if owner is not None and owner != me:
+            continue
         score = float(np.dot(query_vec, vec))
         if score > best_score:
             best_id, best_name, best_score = skill_id, skill_name, score

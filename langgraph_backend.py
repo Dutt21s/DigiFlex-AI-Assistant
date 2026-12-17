@@ -13,6 +13,7 @@ import skills_backend
 import tool_policy_backend
 import context_backend
 import threads_backend
+import db
 import attachments
 
 tools = [search_tool, retrieve_documents, generate_file]
@@ -331,7 +332,9 @@ def tools_node(state: ChatState, config):
 
 
 
-conn = sqlite3.connect("chatbot.db", check_same_thread=False)
+# The checkpointer keeps its own long-lived connection, configured like the
+# rest (WAL, busy timeout) and opened after the schema is migrated (DFX-15).
+conn = db.raw_connection()
 # DFX-66: the Tasks feature was retired and its saved templates are not kept.
 conn.execute("DROP TABLE IF EXISTS tasks")
 conn.commit()
@@ -425,10 +428,14 @@ def _backfill_threads() -> None:
     threads_backend.backfill((tid, title, ts) for tid, (title, ts) in latest.items())
 
 
-def retrieve_all_threads():
-    """Chats for the sidebar, most recent activity first (DFX-13)."""
+def ensure_threads_backfilled() -> None:
     if not threads_backend.is_backfilled():
         _backfill_threads()
+
+
+def retrieve_all_threads():
+    """The current user's chats, most recent activity first (DFX-13, DFX-15)."""
+    ensure_threads_backfilled()
     return [{"thread_id": t["thread_id"], "title": t["title"]} for t in threads_backend.list_threads()]
 
 

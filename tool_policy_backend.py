@@ -10,9 +10,8 @@ Every tool the assistant can call has a policy for the current user:
 When a user has not chosen a policy, the default comes from the tool's risk
 class: read-only tools are `auto`; write and destructive tools are `ask`.
 
-Policies are stored per user. There is no auth yet, so everything runs as
-DEFAULT_USER_ID; the `user_id` column (and the `workspace_id` reserved below)
-is where per-user / per-workspace scoping plugs in later.
+Policies are stored per user in a workspace: the request context (DFX-15),
+which is one default user until sign-in exists.
 
 Every decision (auto-run, approve, edit, skip, blocked) is written to
 tool_approval_decisions so the Phase 7 audit log has history to show.
@@ -22,8 +21,9 @@ import sqlite3
 from datetime import datetime, timezone
 from typing import Optional
 
-TOOL_POLICY_DB_PATH = "chatbot.db"
-DEFAULT_USER_ID = "local-user"
+import db
+import request_context
+
 
 POLICIES = ("auto", "ask", "never")
 RISK_CLASSES = ("read", "write", "destructive")
@@ -61,30 +61,7 @@ def _now() -> str:
 
 
 def _get_conn():
-    conn = sqlite3.connect(TOOL_POLICY_DB_PATH, check_same_thread=False)
-    conn.execute("""
-        CREATE TABLE IF NOT EXISTS tool_policies (
-            user_id TEXT NOT NULL,
-            tool_name TEXT NOT NULL,
-            policy TEXT NOT NULL,
-            updated_at TEXT NOT NULL,
-            PRIMARY KEY (user_id, tool_name)
-        )
-    """)
-    conn.execute("""
-        CREATE TABLE IF NOT EXISTS tool_approval_decisions (
-            id INTEGER PRIMARY KEY AUTOINCREMENT,
-            user_id TEXT NOT NULL,
-            thread_id TEXT,
-            tool_name TEXT NOT NULL,
-            tool_call_id TEXT,
-            decision TEXT NOT NULL,
-            policy TEXT NOT NULL,
-            args_json TEXT,
-            created_at TEXT NOT NULL
-        )
-    """)
-    return conn
+    return db.connect()
 
 
 def risk_of(tool_name: str) -> str:
@@ -95,54 +72,59 @@ def default_policy(tool_name: str) -> str:
     return DEFAULT_POLICY_BY_RISK[risk_of(tool_name)]
 
 
-def get_policy(tool_name: str, user_id: str = DEFAULT_USER_ID) -> str:
+def _owner() -> tuple[str, str]:
+    ctx = request_context.current()
+    return ctx.workspace_id, ctx.user_id
+
+
+OWNER = "workspace_id = ? AND user_id = ?"
+
+
+def get_policy(tool_name: str) -> str:
     conn = _get_conn()
     row = conn.execute(
-        "SELECT policy FROM tool_policies WHERE user_id = ? AND tool_name = ?",
-        (user_id, tool_name),
+        f"SELECT policy FROM tool_policies WHERE {OWNER} AND tool_name = ?", (*_owner(), tool_name)
     ).fetchone()
     conn.close()
     return row[0] if row else default_policy(tool_name)
 
 
-def get_policies(user_id: str = DEFAULT_USER_ID) -> dict[str, str]:
+def get_policies() -> dict[str, str]:
     """Effective policy for every catalog tool (stored choice or risk default)."""
     conn = _get_conn()
-    stored = dict(conn.execute(
-        "SELECT tool_name, policy FROM tool_policies WHERE user_id = ?", (user_id,)
-    ).fetchall())
+    stored = dict(conn.execute(f"SELECT tool_name, policy FROM tool_policies WHERE {OWNER}", _owner()).fetchall())
     conn.close()
     names = set(TOOL_CATALOG) | set(stored)
     return {name: stored.get(name, default_policy(name)) for name in names}
 
 
-def set_policy(tool_name: str, policy: str, user_id: str = DEFAULT_USER_ID) -> str:
+def set_policy(tool_name: str, policy: str) -> str:
     if policy not in POLICIES:
         raise ValueError(f"Unknown policy '{policy}'. Use one of: {', '.join(POLICIES)}.")
     if tool_name not in TOOL_CATALOG:
         raise ValueError(f"Unknown tool '{tool_name}'.")
     conn = _get_conn()
     conn.execute(
-        "INSERT INTO tool_policies (user_id, tool_name, policy, updated_at) VALUES (?, ?, ?, ?) "
-        "ON CONFLICT(user_id, tool_name) DO UPDATE SET policy = excluded.policy, updated_at = excluded.updated_at",
-        (user_id, tool_name, policy, _now()),
+        "INSERT INTO tool_policies (workspace_id, user_id, tool_name, policy, updated_at) VALUES (?, ?, ?, ?, ?) "
+        "ON CONFLICT(workspace_id, user_id, tool_name) DO UPDATE SET policy = excluded.policy, updated_at = excluded.updated_at",
+        (*_owner(), tool_name, policy, _now()),
     )
     conn.commit()
     conn.close()
     return policy
 
 
-def reset_policy(tool_name: str, user_id: str = DEFAULT_USER_ID) -> str:
+def reset_policy(tool_name: str) -> str:
     conn = _get_conn()
-    conn.execute("DELETE FROM tool_policies WHERE user_id = ? AND tool_name = ?", (user_id, tool_name))
+    conn.execute(f"DELETE FROM tool_policies WHERE {OWNER} AND tool_name = ?", (*_owner(), tool_name))
     conn.commit()
     conn.close()
     return default_policy(tool_name)
 
 
-def list_tools(user_id: str = DEFAULT_USER_ID) -> list[dict]:
+def list_tools() -> list[dict]:
     """Catalog + effective policy, for the Tools & permissions page."""
-    policies = get_policies(user_id)
+    policies = get_policies()
     out = []
     for name, meta in TOOL_CATALOG.items():
         policy = policies[name]
@@ -158,9 +140,9 @@ def list_tools(user_id: str = DEFAULT_USER_ID) -> list[dict]:
     return out
 
 
-def allowed_tools(tools: list, user_id: str = DEFAULT_USER_ID) -> list:
+def allowed_tools(tools: list) -> list:
     """Drops `never` tools so they are never bound to the model."""
-    policies = get_policies(user_id)
+    policies = get_policies()
     return [t for t in tools if policies.get(t.name, default_policy(t.name)) != "never"]
 
 
@@ -172,33 +154,32 @@ def record_decision(
     thread_id: str = "",
     tool_call_id: str = "",
     args: Optional[dict] = None,
-    user_id: str = DEFAULT_USER_ID,
 ) -> None:
     """decision ∈ auto | approve | approve_always | edit | skip | blocked."""
     conn = _get_conn()
     conn.execute(
         "INSERT INTO tool_approval_decisions "
-        "(user_id, thread_id, tool_name, tool_call_id, decision, policy, args_json, created_at) "
-        "VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
-        (user_id, thread_id, tool_name, tool_call_id, decision, policy,
+        "(workspace_id, user_id, thread_id, tool_name, tool_call_id, decision, policy, args_json, created_at) "
+        "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
+        (*_owner(), thread_id, tool_name, tool_call_id, decision, policy,
          json.dumps(args or {}, default=str), _now()),
     )
     conn.commit()
     conn.close()
 
 
-def list_decisions(limit: int = 50, user_id: str = DEFAULT_USER_ID, thread_id: Optional[str] = None) -> list[dict]:
+def list_decisions(limit: int = 50, thread_id: Optional[str] = None) -> list[dict]:
     conn = _get_conn()
     conn.row_factory = sqlite3.Row
     if thread_id:
         rows = conn.execute(
-            "SELECT * FROM tool_approval_decisions WHERE user_id = ? AND thread_id = ? ORDER BY id DESC LIMIT ?",
-            (user_id, thread_id, limit),
+            f"SELECT * FROM tool_approval_decisions WHERE {OWNER} AND thread_id = ? ORDER BY id DESC LIMIT ?",
+            (*_owner(), thread_id, limit),
         ).fetchall()
     else:
         rows = conn.execute(
-            "SELECT * FROM tool_approval_decisions WHERE user_id = ? ORDER BY id DESC LIMIT ?",
-            (user_id, limit),
+            f"SELECT * FROM tool_approval_decisions WHERE {OWNER} ORDER BY id DESC LIMIT ?",
+            (*_owner(), limit),
         ).fetchall()
     conn.close()
     out = []

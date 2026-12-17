@@ -177,8 +177,7 @@ huge_retrieve_documents.name = "retrieve_documents"
 
 class GraphContextTest(unittest.TestCase):
     def setUp(self):
-        if os.path.exists(policy.TOOL_POLICY_DB_PATH):
-            os.remove(policy.TOOL_POLICY_DB_PATH)
+        harness.reset_policy_tables()
         harness.TOOL_RUNS.clear()
         FAKE_LLM.script.clear()
         FAKE_LLM.bound_history.clear()

@@ -20,6 +20,9 @@ from unittest import mock
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 sys.path.insert(0, ROOT)
 
+# Tests never call OpenAI; a placeholder key lets the client be built
+# without the developer's .env (load_dotenv won't override it).
+os.environ.setdefault("OPENAI_API_KEY", "test-key-not-used")
 # No LangSmith tracing from tests (load_dotenv won't override these).
 os.environ["LANGCHAIN_TRACING_V2"] = "false"
 os.environ["LANGSMITH_TRACING"] = "false"
@@ -45,12 +48,28 @@ finally:
         sys.modules.pop(name, None)
     sys.modules.update(_saved)
 
-UPLOAD_DIR = shared.UPLOAD_DIR
-GENERATED_DIR = file_gen_backend.GENERATED_DIR
+import db  # noqa: E402
+import storage  # noqa: E402
+import request_context  # noqa: E402
+
+# The default user's folders (DFX-15), relative to each test's folder.
+UPLOAD_DIR = storage.uploads_dir(request_context.DEFAULT, create=False)
+
+# No test may reach the real chat model (OpenAI); fail loudly if one tries.
+from langchain_openai import ChatOpenAI as _ChatOpenAI  # noqa: E402
+
+
+def _no_network(*a, **k):
+    raise AssertionError("a test tried to call the real chat model")
+
+
+_ChatOpenAI._generate = _no_network
+_ChatOpenAI._stream = _no_network
+GENERATED_DIR = storage.generated_dir(request_context.DEFAULT, create=False)
 MB = 1024 * 1024
 
 
-def tree_checksums(root: str, skip=("uploaded_docs", "faiss_index", "extracted_md")) -> dict:
+def tree_checksums(root: str, skip=("data", "faiss_index")) -> dict:
     sums = {}
     for dirpath, dirnames, filenames in os.walk(root):
         dirnames[:] = [d for d in dirnames if os.path.relpath(os.path.join(dirpath, d), root) not in skip]
@@ -118,6 +137,9 @@ class ApiTestBase(unittest.TestCase):
     def setUp(self):
         self.root = tempfile.mkdtemp(prefix="case-", dir=_TMP)
         os.chdir(self.root)
+        # Each test has its own database (DFX-15: one database for every table).
+        self._saved_db = db.DB_PATH
+        db.DB_PATH = os.path.join(self.root, "chatbot.db")
         os.makedirs(UPLOAD_DIR)
         os.makedirs(GENERATED_DIR)
         shared.vectorstore = None
@@ -132,6 +154,7 @@ class ApiTestBase(unittest.TestCase):
 
     def tearDown(self):
         self.env.stop()
+        db.DB_PATH = self._saved_db
         os.chdir(_CWD)
 
     def upload(self, name, body=b"hello world, this is a test document.", ctype="text/plain"):
@@ -258,7 +281,7 @@ class DownloadTest(ApiTestBase):
             r = self.client.get(f"/api/documents/{name}/download")
             self.assertEqual(r.status_code, 404, name)
             self.assertNotIn(b"top secret", r.content)
-        self.assertEqual([d["filename"] for d in docs.audit_stored_paths()], ["x.txt", "y.txt"])
+        self.assertEqual(sorted(d["filename"] for d in docs.audit_stored_paths()), ["x.txt", "y.txt"])
 
     def test_generated_download(self):
         with open(os.path.join(GENERATED_DIR, "out.txt"), "wb") as f:
@@ -425,6 +448,9 @@ class AttachmentApiTest(ApiTestBase):
             AIMessage(content="It is a report."),
             HumanMessage(content="old style [File: legacy.pdf]"),
         ]}, tasks=[])
+        import threads_backend
+        threads_backend.backfill([])
+        threads_backend.touch("t1", "a chat")  # the default user's chat (DFX-15 checks ownership)
         with mock.patch.object(api.chatbot, "get_state", return_value=state):
             msgs = self.client.get("/api/threads/t1/messages").json()
             activity = self.client.get("/api/threads/t1/activity").json()
@@ -594,7 +620,7 @@ class SpaceRegistryTest(ApiTestBase):
         self.assertEqual(found[0].metadata["source"], r["filename"])
 
     def test_backfill_and_migration_of_old_rows(self):
-        conn = sqlite3.connect(docs.DOCS_DB_PATH)
+        conn = sqlite3.connect(db.DB_PATH)
         conn.execute("DROP TABLE IF EXISTS documents")
         conn.execute("CREATE TABLE documents (filename TEXT PRIMARY KEY, file_path TEXT NOT NULL, "
                      "uploaded_at TEXT NOT NULL, rag_chunks INTEGER DEFAULT 0)")
@@ -716,15 +742,7 @@ class ThreadsListTest(ApiTestBase):
         super().setUp()
         import threads_backend
         self.tb = threads_backend
-        # This test's own database (another test file may have pointed the
-        # module elsewhere); restored afterwards.
-        self._saved_path = threads_backend.THREADS_DB_PATH
-        threads_backend.THREADS_DB_PATH = os.path.join(self.root, "chatbot.db")
         self.tb.backfill([])  # a fresh database: nothing to copy in
-
-    def tearDown(self):
-        self.tb.THREADS_DB_PATH = self._saved_path
-        super().tearDown()
 
     def send(self, thread_id, message="", attachments=()):
         with mock.patch.object(api, "_stream_graph_events", lambda graph_input, tid: iter(())):
@@ -769,12 +787,11 @@ class ThreadsListTest(ApiTestBase):
         spec = importlib.util.spec_from_file_location("threads_backend_restarted", os.path.join(ROOT, "threads_backend.py"))
         fresh = importlib.util.module_from_spec(spec)
         spec.loader.exec_module(fresh)
-        fresh.THREADS_DB_PATH = self.tb.THREADS_DB_PATH
         self.assertEqual([t["title"] for t in fresh.list_threads()], ["newer", "older"])
 
     def test_chats_from_before_the_table_are_copied_in_once(self):
         import sqlite3
-        conn = sqlite3.connect(self.tb.THREADS_DB_PATH)
+        conn = sqlite3.connect(db.DB_PATH)
         conn.execute("DELETE FROM threads_meta")
         conn.commit()
         conn.close()
@@ -802,6 +819,248 @@ class ThreadsListTest(ApiTestBase):
     def test_note_file_endpoint_is_gone(self):
         r = self.client.post("/api/threads/t1/note-file", json={"filename": "a.txt"})
         self.assertIn(r.status_code, (404, 405))
+
+
+
+class MigrationTest(unittest.TestCase):
+    """DFX-15: versioned migrations run by themselves and keep existing data."""
+
+    def setUp(self):
+        self.root = tempfile.mkdtemp(prefix="migrate-", dir=_TMP)
+        os.chdir(self.root)
+
+    def tearDown(self):
+        os.chdir(_CWD)
+
+    SYSTEM_TABLES = {"schema_migrations", "checkpoints", "writes", "sqlite_sequence"}
+
+    def owner_indexed(self, conn, table):
+        for (name,) in conn.execute("SELECT name FROM sqlite_master WHERE type='index' AND tbl_name=?", (table,)):
+            cols = [r[2] for r in conn.execute(f"PRAGMA index_info('{name}')")]
+            if cols[:2] == ["workspace_id", "user_id"]:
+                return True
+        # A primary key that starts with the owner counts too (tool_policies).
+        pk = [r[1] for r in sorted(conn.execute(f"PRAGMA table_info({table})"), key=lambda r: r[5]) if r[5]]
+        return pk[:2] == ["workspace_id", "user_id"]
+
+    def test_fresh_database_has_owner_columns_and_indexes_everywhere(self):
+        path = os.path.join(self.root, "fresh.db")
+        self.assertEqual(db.migrate(path), [1, 2, 3])
+        conn = sqlite3.connect(path)
+        tables = {r[0] for r in conn.execute("SELECT name FROM sqlite_master WHERE type='table'")} - self.SYSTEM_TABLES
+        self.assertGreaterEqual(tables, {"documents", "threads", "tool_policies", "tool_approval_decisions", "skills",
+                                         "skill_versions", "skill_executions", "skill_tool_permissions", "skill_knowledge_sources"})
+        for t in sorted(tables):
+            cols = {r[1] for r in conn.execute(f"PRAGMA table_info({t})")}
+            self.assertLessEqual({"workspace_id", "user_id"}, cols, t)
+            self.assertTrue(self.owner_indexed(conn, t), f"{t} has no index on (workspace_id, user_id)")
+        self.assertEqual(conn.execute("PRAGMA journal_mode").fetchone()[0], "wal")
+        self.assertEqual(db.migrate(path), [])  # already current
+
+    def test_existing_data_is_kept_and_files_move_under_data(self):
+        path = os.path.join(self.root, "chatbot.db")
+        os.makedirs("uploaded_docs")
+        with open("uploaded_docs/" + "a" * 32 + ".txt", "w") as f:
+            f.write("old file")
+        os.makedirs("generated_files")
+        with open("generated_files/report.pdf", "w") as f:
+            f.write("pdf")
+        conn = sqlite3.connect(path)
+        conn.executescript("""
+            CREATE TABLE documents (filename TEXT PRIMARY KEY, file_path TEXT NOT NULL, uploaded_at TEXT NOT NULL, rag_chunks INTEGER DEFAULT 0);
+            CREATE TABLE tool_policies (user_id TEXT NOT NULL, tool_name TEXT NOT NULL, policy TEXT NOT NULL, updated_at TEXT NOT NULL, PRIMARY KEY (user_id, tool_name));
+            CREATE TABLE tool_approval_decisions (id INTEGER PRIMARY KEY AUTOINCREMENT, user_id TEXT NOT NULL, thread_id TEXT, tool_name TEXT NOT NULL, tool_call_id TEXT, decision TEXT NOT NULL, policy TEXT NOT NULL, args_json TEXT, created_at TEXT NOT NULL);
+        """)
+        conn.execute("INSERT INTO documents VALUES ('notes.txt', ?, '2026-01-01', 2)", ("uploaded_docs/" + "a" * 32 + ".txt",))
+        conn.execute("INSERT INTO tool_policies VALUES ('local-user', 'web_search', 'never', '2026-01-01')")
+        conn.execute("INSERT INTO tool_approval_decisions (user_id, tool_name, decision, policy, created_at) VALUES ('local-user', 'web_search', 'auto', 'auto', 'x')")
+        conn.commit()
+        conn.close()
+
+        self.assertEqual(db.migrate(path), [1, 2, 3])
+        conn = sqlite3.connect(path)
+        (row,) = conn.execute("SELECT workspace_id, user_id, filename, file_path, rag_chunks, size FROM documents").fetchall()
+        new_path = os.path.join("data", "default", "default", "uploads", "a" * 32 + ".txt")
+        self.assertEqual(row, ("default", "default", "notes.txt", new_path, 2, None))
+        self.assertTrue(os.path.isfile(new_path))
+        self.assertTrue(os.path.isfile("uploaded_docs/" + "a" * 32 + ".txt"))  # copied, not moved
+        self.assertTrue(os.path.isfile("data/default/default/generated/report.pdf"))
+        self.assertEqual(conn.execute("SELECT workspace_id, user_id, policy FROM tool_policies").fetchall(),
+                         [("default", "default", "never")])
+        self.assertEqual(conn.execute("SELECT user_id FROM tool_approval_decisions").fetchall(), [("default",)])
+        self.assertTrue(any(n.endswith(".before-v2") for n in os.listdir("data/backups")))
+
+    def test_a_failed_step_changes_nothing(self):
+        path = os.path.join(self.root, "broken.db")
+        def boom(conn):
+            conn.execute("CREATE TABLE half_done (x)")
+            raise RuntimeError("step failed")
+        with mock.patch.object(db, "MIGRATIONS", db.MIGRATIONS + [(99, "broken", boom)]):
+            with self.assertRaises(RuntimeError):
+                db.migrate(path)
+        conn = sqlite3.connect(path)
+        self.assertNotIn("half_done", {r[0] for r in conn.execute("SELECT name FROM sqlite_master")})
+        self.assertEqual([r[0] for r in conn.execute("SELECT version FROM schema_migrations ORDER BY 1")], [1, 2, 3])
+
+
+class TwoUsersTest(ApiTestBase):
+    """DFX-15: every query is scoped to the request's user and workspace."""
+
+    ALICE = {"X-User-Id": "alice", "X-Workspace-Id": "acme"}
+    BOB = {"X-User-Id": "bob", "X-Workspace-Id": "acme"}
+
+    def setUp(self):
+        super().setUp()
+        self.trust = mock.patch.dict(os.environ, {"DFX_TRUST_CONTEXT_HEADERS": "1"})
+        self.trust.start()
+        import threads_backend
+        threads_backend.backfill([])
+
+    def tearDown(self):
+        self.trust.stop()
+        super().tearDown()
+
+    def up(self, who, name, body=b"shared words about the quarterly budget", ctype="text/plain"):
+        return self.client.post("/api/documents", files={"file": (name, body, ctype)}, headers=who)
+
+    def chat(self, who, thread_id, message="hello", attachments=()):
+        with mock.patch.object(api, "_stream_graph_events", lambda graph_input, tid: iter(())):
+            return self.client.post("/api/chat/stream", headers=who, json={
+                "thread_id": thread_id, "message": message, "attachments": list(attachments)})
+
+    def test_space_files_and_search_are_per_user(self):
+        a = self.up(self.ALICE, "budget.txt").json()
+        self.assertTrue(a["file_path"].startswith(os.path.join("data", "acme", "alice", "uploads")))
+        self.assertEqual(self.client.get("/api/documents", headers=self.BOB).json(), [])
+        for url in (f"/api/files/{a['file_id']}?inline=1", f"/api/files/{a['file_id']}/text", "/api/documents/budget.txt/download"):
+            self.assertEqual(self.client.get(url, headers=self.BOB).status_code, 404, url)
+        # Same name and same content for Bob: his own entry, not "(2)", not a duplicate of Alice's.
+        b = self.up(self.BOB, "budget.txt").json()
+        self.assertEqual((b["filename"], b["duplicate"]), ("budget.txt", False))
+        self.assertNotEqual(b["file_id"], a["file_id"])
+        # Bob can't attach Alice's file.
+        r = self.chat(self.BOB, "bob-1", attachments=[{"file_id": a["file_id"]}])
+        self.assertEqual(r.status_code, 400)
+        # Search only sees the user's own chunks.
+        with request_context.use(request_context.RequestContext("alice", "acme")):
+            self.client.delete("/api/documents/budget.txt", headers=self.ALICE)
+            self.assertEqual(shared.search_documents("quarterly budget"), [])
+        with request_context.use(request_context.RequestContext("bob", "acme")):
+            self.assertEqual({d.metadata["source"] for d in shared.search_documents("quarterly budget")}, {"budget.txt"})
+        self.assertEqual(len(self.client.get("/api/documents", headers=self.BOB).json()), 1)
+
+    def test_clearing_space_only_clears_your_own(self):
+        self.up(self.ALICE, "a.txt", b"alpha words")
+        self.up(self.BOB, "b.txt", b"beta words")
+        self.client.delete("/api/documents", headers=self.ALICE)
+        self.assertEqual(self.client.get("/api/documents", headers=self.ALICE).json(), [])
+        self.assertEqual([d["filename"] for d in self.client.get("/api/documents", headers=self.BOB).json()], ["b.txt"])
+        with request_context.use(request_context.RequestContext("bob", "acme")):
+            self.assertEqual(shared.indexed_sources(), {"b.txt"})
+
+    def test_chats_are_per_user(self):
+        self.assertEqual(self.chat(self.ALICE, "alice-1", "alice's question").status_code, 200)
+        self.assertEqual([t["title"] for t in self.client.get("/api/threads", headers=self.ALICE).json()], ["alice's question"])
+        self.assertEqual(self.client.get("/api/threads", headers=self.BOB).json(), [])
+        for method, url in (("get", "/api/threads/alice-1/messages"), ("get", "/api/threads/alice-1/activity"),
+                            ("get", "/api/threads/alice-1/approval"), ("post", "/api/threads/alice-1/finalize-title"),
+                            ("delete", "/api/threads/alice-1")):
+            self.assertEqual(getattr(self.client, method)(url, headers=self.BOB).status_code, 404, url)
+        self.assertEqual(self.chat(self.BOB, "alice-1", "taking over").status_code, 404)
+        r = self.client.post("/api/chat/approve", headers=self.BOB, json={"thread_id": "alice-1", "action": "approve"})
+        self.assertEqual(r.status_code, 404)
+        self.assertEqual(len(self.client.get("/api/threads", headers=self.ALICE).json()), 1)  # untouched
+
+    def test_tool_policies_and_decisions_are_per_user(self):
+        self.client.put("/api/tools/web_search/policy", json={"policy": "never"}, headers=self.ALICE)
+        policies = lambda who: {t["name"]: t["policy"] for t in self.client.get("/api/tools", headers=who).json()}
+        self.assertEqual(policies(self.ALICE)["web_search"], "never")
+        self.assertEqual(policies(self.BOB)["web_search"], "auto")
+        import tool_policy_backend as tp
+        with request_context.use(request_context.RequestContext("alice", "acme")):
+            tp.record_decision("web_search", "auto", "auto", thread_id="alice-1")
+        self.assertEqual(len(self.client.get("/api/tools/decisions", headers=self.ALICE).json()), 1)
+        self.assertEqual(self.client.get("/api/tools/decisions", headers=self.BOB).json(), [])
+
+    def test_skills_are_per_user(self):
+        sk = api.skills_backend  # the real module (another test file stubs skills_backend in sys.modules)
+        with request_context.use(request_context.RequestContext("alice", "acme")):
+            s = sk.create_skill("Alice Helper", "Helps Alice", "Writing", "Do things.")
+            self.assertIn(s["id"], {x["id"] for x in sk.list_skills()})
+        with request_context.use(request_context.RequestContext("bob", "acme")):
+            self.assertNotIn(s["id"], {x["id"] for x in sk.list_skills()})
+            self.assertIsNone(sk.get_skill(s["id"]))
+            with self.assertRaises(ValueError):
+                sk.update_skill_content(s["id"], "---\nid: x\n---\nbody")
+            with self.assertRaises(ValueError):
+                sk.publish_skill(s["id"])
+        self.assertTrue(os.path.isdir(os.path.join("skills", "users", "acme", "alice")))
+
+    def test_generated_files_are_per_user(self):
+        with request_context.use(request_context.RequestContext("alice", "acme")):
+            folder = storage.generated_dir()
+        self.assertEqual(folder, os.path.join("data", "acme", "alice", "generated"))
+        with open(os.path.join(folder, "report.txt"), "w") as f:
+            f.write("alice's report")
+        self.assertEqual(self.client.get("/api/generated/report.txt", headers=self.ALICE).text, "alice's report")
+        self.assertEqual(self.client.get("/api/generated/report.txt", headers=self.BOB).status_code, 404)
+
+    def test_headers_are_ignored_unless_trusted_and_bad_ids_refused(self):
+        self.up(self.ALICE, "a.txt", b"alpha")
+        self.assertEqual(self.client.get("/api/documents", headers={"X-User-Id": "../../etc"}).status_code, 400)
+        with mock.patch.dict(os.environ, {"DFX_TRUST_CONTEXT_HEADERS": ""}):
+            # Without the switch every request is the default user, whatever it claims.
+            self.assertEqual(self.client.get("/api/documents", headers=self.ALICE).json(), [])
+
+
+class ConcurrencyTest(ApiTestBase):
+    """DFX-15: 20 chats at once (plus uploads and lists) without "database is locked"."""
+
+    def test_twenty_concurrent_chats(self):
+        from concurrent.futures import ThreadPoolExecutor
+        from langchain_core.language_models.chat_models import BaseChatModel
+        from langchain_core.messages import AIMessage
+        from langchain_core.outputs import ChatGeneration, ChatResult
+        import threads_backend
+        threads_backend.backfill([])
+
+        class Echo(BaseChatModel):
+            @property
+            def _llm_type(self):
+                return "echo"
+
+            def bind_tools(self, tools, **kwargs):
+                return self
+
+            def _generate(self, messages, stop=None, run_manager=None, **kwargs):
+                return ChatResult(generations=[ChatGeneration(message=AIMessage(content="ok " + str(len(messages))))])
+
+        fid = self.upload("notes.txt", body=b"Shared notes for every chat.").json()["file_id"]
+
+        def chat(i):
+            r = self.client.post("/api/chat/stream", json={
+                "thread_id": f"load-{i}", "message": f"question {i}", "attachments": [{"file_id": fid}]})
+            return r.status_code, r.text
+
+        def other(i):
+            if i % 2:
+                return self.upload(f"extra-{i}.txt", body=f"extra {i}".encode()).status_code, ""
+            return self.client.get("/api/threads").status_code, ""
+
+        # Patch the graph module the API really uses (this file swaps modules in
+        # sys.modules, so `import langgraph_backend` could be another copy).
+        graph_globals = api.delete_thread.__globals__
+        with mock.patch.dict(graph_globals, {"llm": Echo(), "title_llm": Echo()}):
+            with ThreadPoolExecutor(max_workers=24) as pool:
+                chats = list(pool.map(chat, range(20)))
+                others = list(pool.map(other, range(10)))
+        for status, text in chats:
+            self.assertEqual(status, 200)
+            self.assertIn('"type": "done"', text)
+            self.assertNotIn("locked", text.lower())
+            self.assertNotIn('"type": "error"', text)
+        self.assertEqual({s for s, _ in others}, {200})
+        self.assertEqual(len(self.client.get("/api/threads").json()), 20)
 
 
 if __name__ == "__main__":

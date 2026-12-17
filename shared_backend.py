@@ -1,6 +1,7 @@
 from langchain_core.tools import tool
 from langchain_core.runnables import RunnableConfig
 import attachments
+import request_context
 import extract_backend
 from langchain_core.documents import Document
 from langchain_openai import ChatOpenAI
@@ -42,8 +43,9 @@ title_llm = ChatOpenAI(
 # ========== RAG: document ingestion + retrieval ==========
 
 FAISS_INDEX_DIR = "faiss_index"
-UPLOAD_DIR = "uploaded_docs"
-os.makedirs(UPLOAD_DIR, exist_ok=True)
+# Uploads live per user under data/{workspace}/{user}/uploads (storage.py,
+# DFX-15). The search index stays one file for now (moving to pgvector in
+# DFX-62); every chunk carries its owner and searches filter on it.
 
 embeddings = HuggingFaceEmbeddings(model_name="sentence-transformers/all-MiniLM-L6-v2")
 
@@ -93,8 +95,11 @@ def ingest_file(file_path: str, source_name: str | None = None) -> int:
     if not raw_docs:
         return 0
     source = source_name or os.path.basename(file_path)
+    ctx = request_context.current()
     for d in raw_docs:
         d.metadata["source"] = source
+        d.metadata["workspace_id"] = ctx.workspace_id
+        d.metadata["user_id"] = ctx.user_id
 
     chunks = text_splitter.split_documents(raw_docs)
     if not chunks:
@@ -109,14 +114,25 @@ def ingest_file(file_path: str, source_name: str | None = None) -> int:
     return len(chunks)
 
 
+def _owner_of(md: dict) -> tuple[str, str]:
+    """A chunk's (workspace, user); chunks from before DFX-15 are the default user's."""
+    return (md.get("workspace_id") or request_context.DEFAULT_WORKSPACE_ID,
+            md.get("user_id") or request_context.DEFAULT_USER_ID)
+
+
+def _is_mine(md: dict) -> bool:
+    ctx = request_context.current()
+    return _owner_of(md) == (ctx.workspace_id, ctx.user_id)
+
+
 def _remove_chunks(keep) -> int:
-    """Delete every indexed chunk whose source `keep(source)` rejects; save
+    """Delete every indexed chunk whose metadata `keep(md)` rejects; save
     the index (or drop it when empty). Returns the number removed."""
     global vectorstore
     with _index_lock:
         if vectorstore is None:
             return 0
-        ids = [i for i, d in vectorstore.docstore._dict.items() if not keep(d.metadata.get("source"))]
+        ids = [i for i, d in vectorstore.docstore._dict.items() if not keep(d.metadata)]
         if not ids:
             return 0
         if len(ids) == vectorstore.index.ntotal:
@@ -128,22 +144,28 @@ def _remove_chunks(keep) -> int:
 
 
 def indexed_sources() -> set:
-    """Names of the files that have chunks in the search index."""
+    """Names of the current user's files that have chunks in the search index."""
     with _index_lock:
         if vectorstore is None:
             return set()
-        return {d.metadata.get("source") for d in vectorstore.docstore._dict.values()}
+        return {d.metadata.get("source") for d in vectorstore.docstore._dict.values() if _is_mine(d.metadata)}
 
 
 def remove_from_index(source_name: str) -> int:
     """Remove a deleted Space file's chunks, so answers can't use it (DFX-102)."""
-    return _remove_chunks(lambda source: source != source_name)
+    return _remove_chunks(lambda md: not (_is_mine(md) and md.get("source") == source_name))
 
 
-def purge_orphan_chunks(valid_sources) -> int:
-    """Remove chunks of files no longer in Space (deleted before DFX-102)."""
-    valid = set(valid_sources)
-    return _remove_chunks(lambda source: source in valid)
+def clear_owner_chunks() -> int:
+    """Remove all of the current user's chunks (their Space was cleared)."""
+    return _remove_chunks(lambda md: not _is_mine(md))
+
+
+def purge_orphan_chunks(valid) -> int:
+    """Remove chunks of files no longer in Space (deleted before DFX-102).
+    `valid` holds (workspace_id, user_id, filename) for every Space file."""
+    valid = set(valid)
+    return _remove_chunks(lambda md: (*_owner_of(md), md.get("source")) in valid)
 
 
 def load_attachment_text(filename: str) -> str | None:
@@ -172,13 +194,13 @@ def search_documents(query: str, files: list[str] | None = None, k: int = 4) -> 
     can't crowd the attached ones out of the results (DFX-99)."""
     if vectorstore is None:
         return []
-    if not files:
-        return vectorstore.similarity_search(query, k=k)
-    allowed = set(files)
+    # Only the current user's chunks (DFX-15), and only the attached files
+    # when there are any (DFX-99). A filtered search scans the whole index.
+    allowed = set(files) if files else None
     return vectorstore.similarity_search(
         query,
         k=k,
-        filter=lambda md: md.get("source") in allowed,
+        filter=lambda md: _is_mine(md) and (allowed is None or md.get("source") in allowed),
         fetch_k=max(vectorstore.index.ntotal, k),
     )
 

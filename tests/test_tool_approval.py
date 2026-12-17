@@ -110,9 +110,17 @@ try:
 finally:
     os.chdir(_CWD)
 
-policy.TOOL_POLICY_DB_PATH = os.path.join(_TMP, "policies.db")
-import threads_backend  # noqa: E402
-threads_backend.THREADS_DB_PATH = os.path.join(_TMP, "threads.db")  # never the project's chatbot.db
+import db  # noqa: E402
+db.DB_PATH = os.path.join(_TMP, "chatbot.db")  # never the project's chatbot.db (DFX-15: one database)
+
+
+def reset_policy_tables():
+    """Fresh policies and decision log for each test."""
+    conn = db.connect()
+    conn.execute("DELETE FROM tool_policies")
+    conn.execute("DELETE FROM tool_approval_decisions")
+    conn.commit()
+    conn.close()
 
 from langgraph.types import Command  # noqa: E402
 
@@ -123,8 +131,7 @@ def call(name, args, call_id=None):
 
 class ToolApprovalTest(unittest.TestCase):
     def setUp(self):
-        if os.path.exists(policy.TOOL_POLICY_DB_PATH):
-            os.remove(policy.TOOL_POLICY_DB_PATH)
+        reset_policy_tables()
         TOOL_RUNS.clear()
         FAKE_LLM.script.clear()
         FAKE_LLM.bound_history.clear()
