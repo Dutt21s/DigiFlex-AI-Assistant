@@ -37,15 +37,30 @@ function TypeIcon({ name }: { name: string }) {
   return <FileIcon {...props} />;
 }
 
-/** Files on a sent message (read-only chips). */
-export function AttachmentChips({ attachments }: { attachments: Attachment[] }) {
+/** Files on a sent message. Each opens in the viewer when onOpen is given (DFX-107). */
+export function AttachmentChips({
+  attachments,
+  onOpen,
+}: {
+  attachments: Attachment[];
+  onOpen?: (file: Attachment) => void;
+}) {
   if (!attachments.length) return null;
   return (
     <ul className="attachment-chips" aria-label="Attached files">
       {attachments.map((a, i) => (
         <li key={a.file_id || `${a.filename}-${i}`} className="attachment-chip" title={a.filename}>
-          <TypeIcon name={a.filename} />
-          <span className="attachment-chip-name">{a.filename}</span>
+          {onOpen ? (
+            <button type="button" className="attachment-chip-open" aria-label={`Open ${a.filename}`} onClick={() => onOpen(a)}>
+              <TypeIcon name={a.filename} />
+              <span className="attachment-chip-name">{a.filename}</span>
+            </button>
+          ) : (
+            <>
+              <TypeIcon name={a.filename} />
+              <span className="attachment-chip-name">{a.filename}</span>
+            </>
+          )}
         </li>
       ))}
     </ul>
@@ -57,10 +72,12 @@ export function AttachmentTray({
   files,
   onRemove,
   onRetry,
+  onOpen,
 }: {
   files: ComposerFile[];
   onRemove: (key: string) => void;
   onRetry: (key: string) => void;
+  onOpen?: (file: Attachment) => void;
 }) {
   if (!files.length) return null;
   return (
@@ -85,10 +102,23 @@ export function AttachmentTray({
             ) : (
               <TypeIcon name={name} />
             )}
-            <span className="attachment-chip-text">
-              <span className="attachment-chip-name">{name}</span>
-              <span className="attachment-chip-status">{status}</span>
-            </span>
+            {f.status === "ready" && onOpen && f.file_id ? (
+              // A ready file opens in the viewer (DFX-107).
+              <button
+                type="button"
+                className="attachment-chip-text attachment-chip-open"
+                aria-label={`Open ${name}`}
+                onClick={() => onOpen({ file_id: f.file_id!, filename: name })}
+              >
+                <span className="attachment-chip-name">{name}</span>
+                <span className="attachment-chip-status">{status}</span>
+              </button>
+            ) : (
+              <span className="attachment-chip-text">
+                <span className="attachment-chip-name">{name}</span>
+                <span className="attachment-chip-status">{status}</span>
+              </span>
+            )}
             {f.status === "uploading" && (
               <span className="attachment-chip-progress" aria-hidden="true">
                 <span style={{ width: `${Math.max(4, pct)}%` }} />

@@ -15,11 +15,12 @@ import os
 import queue
 import re
 import threading
+from pathlib import Path
 from typing import Any, Optional
 
 from fastapi import FastAPI, File, HTTPException, Request, UploadFile
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import FileResponse, HTMLResponse, JSONResponse, StreamingResponse
+from fastapi.responses import FileResponse, HTMLResponse, JSONResponse, Response, StreamingResponse
 from fastapi.staticfiles import StaticFiles
 from langchain_core.messages import AIMessage, HumanMessage, ToolMessage
 from langgraph.types import Command
@@ -48,6 +49,7 @@ from kg_backend import (
     list_kg_filenames,
 )
 import skills_backend
+import extract_backend
 import file_preview_backend as file_preview
 import tool_policy_backend
 from file_gen_backend import GENERATED_DIR
@@ -549,6 +551,69 @@ def generated_preview(filename: str):
     except file_preview.PreviewError as e:
         body, status = file_preview.error_page(path.name, str(e)), 422
     return HTMLResponse(body, status_code=status, headers=headers)
+
+
+# ---------- Viewing Space files (DFX-107) ----------
+
+_TEXT_CSP = {"Content-Security-Policy": "sandbox; default-src 'none'"}
+_IMAGE_TYPES = {".png": "image/png", ".jpg": "image/jpeg", ".jpeg": "image/jpeg", ".webp": "image/webp",
+                ".gif": "image/gif", ".bmp": "image/bmp"}
+# Uploaded types the viewer may load inline, with their headers. Everything
+# else is served as an attachment. No HTML or SVG: neither can be uploaded.
+_UPLOAD_INLINE_TYPES = {
+    ".pdf": ("application/pdf", {}),
+    **{ext: ("text/plain; charset=utf-8", _TEXT_CSP) for ext in (".txt", ".md", ".json", ".csv", ".tsv")},
+    **{ext: (media, _TEXT_CSP) for ext, media in _IMAGE_TYPES.items()},
+}
+
+
+def _space_file(file_id: str):
+    """(display name, stored path) of a Space document, or 404."""
+    doc = find_document(file_id=file_id) if file_id else None
+    path = get_document_path(doc["filename"]) if doc else None
+    if path is None:
+        raise HTTPException(404, "This file is no longer in Space.")
+    return doc["filename"], path
+
+
+@app.get("/api/files/{file_id}")
+def files_get(file_id: str, inline: bool = False):
+    """A Space file by its file_id: inline for the viewer (?inline=1) when
+    its type is safe to show, otherwise as a download."""
+    name, path = _space_file(file_id)
+    inline_type = _UPLOAD_INLINE_TYPES.get(os.path.splitext(path)[1].lower()) if inline else None
+    if inline_type:
+        media_type, extra = inline_type
+        return FileResponse(path, filename=name, media_type=media_type, content_disposition_type="inline",
+                            headers={"X-Content-Type-Options": "nosniff", **extra})
+    return FileResponse(path, filename=name)
+
+
+@app.get("/api/files/{file_id}/preview")
+def files_preview(file_id: str):
+    """Script-free HTML preview of a DOCX/XLSX/PPTX in Space (as for generated files)."""
+    name, path = _space_file(file_id)
+    path = Path(path)
+    if path.suffix.lower() not in file_preview.PREVIEWABLE:
+        raise HTTPException(415, "No preview for this file type")
+    headers = {"Content-Security-Policy": file_preview.PREVIEW_CSP, "X-Content-Type-Options": "nosniff"}
+    try:
+        body, status = file_preview.render_preview(path), 200
+    except file_preview.PreviewError as e:
+        body, status = file_preview.error_page(name, str(e)), 422
+    return HTMLResponse(body, status_code=status, headers=headers)
+
+
+@app.get("/api/files/{file_id}/text")
+def files_text(file_id: str):
+    """The file's extracted Markdown (DFX-106), for types the browser can't show."""
+    _, path = _space_file(file_id)
+    try:
+        text = extract_backend.markdown_for(path)
+    except Exception as e:
+        raise HTTPException(422, f"Couldn't read this file: {e}")
+    return Response(text or "(No text could be read from this file.)", media_type="text/plain; charset=utf-8",
+                    headers={"X-Content-Type-Options": "nosniff", **_TEXT_CSP})
 
 
 @app.delete("/api/documents/{filename}")

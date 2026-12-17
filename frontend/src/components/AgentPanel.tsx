@@ -1,6 +1,5 @@
 import type { ReactNode } from "react";
 import { FileDown, Paperclip, Sparkles, Wrench } from "lucide-react";
-import { documentDownloadUrl } from "../api";
 import type { DocumentItem, ThreadActivity } from "../types";
 
 export const EMPTY_ACTIVITY: ThreadActivity = { skills: [], tools: [], input_files: [], output_files: [] };
@@ -26,10 +25,13 @@ export function AgentPanel({
   activity,
   documents,
   onOpenFile,
+  onOpenUpload,
 }: {
   activity: ThreadActivity;
   documents: DocumentItem[];
   onOpenFile: (url: string, filename: string) => void;
+  /** Open a file the user attached, in the viewer (DFX-107). */
+  onOpenUpload: (filename: string) => void;
 }) {
   const stored = new Set(documents.map((d) => d.filename));
   return (
@@ -53,7 +55,7 @@ export function AgentPanel({
         {activity.input_files.map((filename) => (
           <li key={filename} className="activity-item">
             {stored.has(filename)
-              ? <a className="activity-item-title" href={documentDownloadUrl(filename)} target="_blank" rel="noreferrer">{filename}</a>
+              ? <button type="button" className="activity-item-title activity-file-btn" onClick={() => onOpenUpload(filename)}>{filename}</button>
               : <><span className="activity-item-title">{filename}</span><span className="activity-item-meta">No longer in Space</span></>}
           </li>
         ))}

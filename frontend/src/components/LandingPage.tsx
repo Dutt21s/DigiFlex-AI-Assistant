@@ -17,7 +17,7 @@ import {
   ShieldCheck,
   User,
 } from "lucide-react";
-import type { ComposerFile, ThreadSummary } from "../types";
+import type { Attachment, ComposerFile, ThreadSummary } from "../types";
 import { AddFilesButton, AttachmentTray, useFileDrop } from "./AttachmentChips";
 
 /** Compass rose SVG — decorative illustration matching the Figma design */
@@ -57,6 +57,7 @@ interface LandingPageProps {
   onAddFiles: (files: File[]) => void;
   onRemoveFile: (key: string) => void;
   onRetryFile: (key: string) => void;
+  onOpenFile: (file: Attachment) => void;
   onNewChat: () => void;
   onSelectThread: (id: string) => void;
   onOpenSpace: () => void;
@@ -99,6 +100,7 @@ export function LandingPage({
   onAddFiles,
   onRemoveFile,
   onRetryFile,
+  onOpenFile,
   onNewChat,
   onSelectThread,
   onOpenSpace,
@@ -251,7 +253,7 @@ export function LandingPage({
 
             {/* ── Prompt composer ── */}
             <div className={`lp-composer${drop.dragging ? " is-dragging" : ""}`} {...drop.dropProps}>
-              <AttachmentTray files={files} onRemove={onRemoveFile} onRetry={onRetryFile} />
+              <AttachmentTray files={files} onRemove={onRemoveFile} onRetry={onRetryFile} onOpen={onOpenFile} />
 
               {/* Textarea */}
               <textarea

@@ -432,5 +432,83 @@ class AttachmentApiTest(ApiTestBase):
         self.assertIsNone(shared.load_attachment_text("missing.txt"))
 
 
+
+class ViewFileApiTest(ApiTestBase):
+    """DFX-107: viewing Space files by file_id."""
+
+    def _docx_bytes(self):
+        from docx import Document
+        d = Document()
+        d.add_heading("Claim summary", level=1)
+        d.add_paragraph("Policy DX-4471.")
+        buf = io.BytesIO()
+        d.save(buf)
+        return buf.getvalue()
+
+    def _png_bytes(self):
+        from PIL import Image
+        buf = io.BytesIO()
+        Image.new("RGB", (4, 4), "white").save(buf, "PNG")
+        return buf.getvalue()
+
+    def test_text_is_served_inline_sandboxed(self):
+        fid = self.upload("notes.txt", body=b"hello <script>alert(1)</script>").json()["file_id"]
+        r = self.client.get(f"/api/files/{fid}?inline=1")
+        self.assertEqual(r.status_code, 200)
+        self.assertTrue(r.headers["content-type"].startswith("text/plain"))
+        self.assertTrue(r.headers["content-disposition"].startswith("inline"))
+        self.assertIn("notes.txt", r.headers["content-disposition"])
+        self.assertEqual(r.headers["x-content-type-options"], "nosniff")
+        self.assertIn("sandbox", r.headers["content-security-policy"])
+
+    def test_without_inline_it_is_a_download(self):
+        fid = self.upload("notes.txt").json()["file_id"]
+        r = self.client.get(f"/api/files/{fid}")
+        self.assertTrue(r.headers["content-disposition"].startswith("attachment"))
+
+    def test_images_inline_with_their_type(self):
+        fid = self.upload("photo.png", body=self._png_bytes(), ctype="image/png").json()["file_id"]
+        r = self.client.get(f"/api/files/{fid}?inline=1")
+        self.assertEqual(r.headers["content-type"], "image/png")
+        self.assertTrue(r.headers["content-disposition"].startswith("inline"))
+        self.assertIn("sandbox", r.headers["content-security-policy"])
+
+    def test_docx_is_never_inline_but_has_preview_and_text(self):
+        fid = self.upload("claim.docx", body=self._docx_bytes(),
+                          ctype="application/vnd.openxmlformats-officedocument.wordprocessingml.document").json()["file_id"]
+        r = self.client.get(f"/api/files/{fid}?inline=1")
+        self.assertTrue(r.headers["content-disposition"].startswith("attachment"))
+        p = self.client.get(f"/api/files/{fid}/preview")
+        self.assertEqual(p.status_code, 200)
+        self.assertIn("Claim summary", p.text)
+        self.assertIn("default-src 'none'", p.headers["content-security-policy"])
+        t = self.client.get(f"/api/files/{fid}/text")
+        self.assertEqual(t.status_code, 200)
+        self.assertIn("## Claim summary", t.text)
+        self.assertIn("sandbox", t.headers["content-security-policy"])
+
+    def test_preview_refuses_types_without_one(self):
+        fid = self.upload("notes.txt").json()["file_id"]
+        self.assertEqual(self.client.get(f"/api/files/{fid}/preview").status_code, 415)
+
+    def test_unknown_traversal_and_deleted_ids_are_404(self):
+        for bad in ("f" * 32, "..%2F..%2Fapi.py", "api.py", "%00"):
+            self.assertEqual(self.client.get(f"/api/files/{bad}?inline=1").status_code, 404, bad)
+            self.assertEqual(self.client.get(f"/api/files/{bad}/text").status_code, 404, bad)
+        fid = self.upload("notes.txt").json()["file_id"]
+        self.client.delete("/api/documents/notes.txt")
+        self.assertEqual(self.client.get(f"/api/files/{fid}?inline=1").status_code, 404)
+
+    def test_tampered_row_outside_space_is_not_served(self):
+        conn = docs._get_conn()
+        conn.execute("INSERT INTO documents VALUES ('x.txt', ?, '2026-01-01', 0)", (os.path.join(self.root, "secret.txt"),))
+        conn.commit()
+        conn.close()
+        for url in ("/api/files/secret?inline=1", "/api/files/secret/text", "/api/files/secret"):
+            r = self.client.get(url)
+            self.assertEqual(r.status_code, 404, url)
+            self.assertNotIn("top secret", r.text)
+
+
 if __name__ == "__main__":
     unittest.main()
