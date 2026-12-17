@@ -9,6 +9,7 @@ import { ApprovalCard } from "./components/ApprovalCard";
 import { UploadPopover } from "./components/UploadPopover";
 import { SpaceDialog } from "./components/SpaceDialog";
 import { KgViewerModal } from "./components/KgViewerModal";
+import { FileViewerDrawer } from "./components/FileViewerDrawer";
 import { ToolsDialog } from "./components/ToolsDialog";
 import SkillsWorkspace from "./components/skills/SkillsWorkspace";
 import { AgentPanel, EMPTY_ACTIVITY } from "./components/AgentPanel";
@@ -61,6 +62,7 @@ function AppInner() {
   const [kgBuilding, setKgBuilding] = useState<KgBuildingState>({});
   const [kgErrors, setKgErrors] = useState<Record<string, string>>({});
   const [kgViewerFile, setKgViewerFile] = useState<string | null>(null);
+  const [viewerFile, setViewerFile] = useState<{ url: string; filename: string } | null>(null);
 
   const [spaceOpen, setSpaceOpen] = useState(false);
   const [toolsOpen, setToolsOpen] = useState(false);
@@ -506,7 +508,11 @@ function AppInner() {
 
       {hasChat && !narrowActivity && (
         <aside className="chat-activity" aria-label="Conversation activity">
-          <AgentPanel activity={shownActivity} documents={documents} />
+          <AgentPanel
+            activity={shownActivity}
+            documents={documents}
+            onOpenFile={(url, filename) => setViewerFile({ url, filename })}
+          />
         </aside>
       )}
       <Dialog.Root open={hasChat && narrowActivity && activityOpen} onOpenChange={setActivityOpen}>
@@ -514,11 +520,25 @@ function AppInner() {
           <Dialog.Overlay className="chat-drawer-overlay" />
           <Dialog.Content className="chat-activity-drawer" aria-describedby={undefined}>
             <Dialog.Title className="sr-only">Conversation activity</Dialog.Title>
-            <AgentPanel activity={shownActivity} documents={documents} />
+            <AgentPanel
+              activity={shownActivity}
+              documents={documents}
+              onOpenFile={(url, filename) => {
+                setActivityOpen(false);
+                setViewerFile({ url, filename });
+              }}
+            />
           </Dialog.Content>
         </Dialog.Portal>
       </Dialog.Root>
 
+      {viewerFile && (
+        <FileViewerDrawer
+          url={viewerFile.url}
+          filename={viewerFile.filename}
+          onClose={() => setViewerFile(null)}
+        />
+      )}
       {spaceOpen && (
         <SpaceDialog
           onClose={() => setSpaceOpen(false)}

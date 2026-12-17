@@ -287,6 +287,19 @@ class NoteFileIn(BaseModel):
     filename: str
 
 
+# A markdown link to a generated file. The model sometimes wraps the URL in
+# angle brackets — [text](</api/generated/x.docx>) — so allow those too.
+_GENERATED_LINK_RE = re.compile(r"\[[^\]]+\]\(\s*<?(/api/generated/([^\s)>]+))>?\s*\)")
+
+
+def _collect_generated_links(content, seen: set, out: list) -> None:
+    for match in _GENERATED_LINK_RE.finditer(content if isinstance(content, str) else ""):
+        url, fname = match.group(1), match.group(2)
+        if url not in seen:
+            seen.add(url)
+            out.append({"filename": fname, "url": url})
+
+
 @app.get("/api/threads/{thread_id}/activity")
 def threads_activity(thread_id: str):
     """Derive activity (skills, tools, input/output files) from stored messages."""
@@ -300,7 +313,6 @@ def threads_activity(thread_id: str):
     for m in messages:
         if isinstance(m, HumanMessage):
             # Files noted via note-file endpoint or [File: x] mentions
-            import re
             for match in re.finditer(r"\[File:\s*([^\]]+)\]", m.content or ""):
                 fname = match.group(1).strip()
                 if fname not in seen_in:
@@ -318,16 +330,14 @@ def threads_activity(thread_id: str):
             if meta.get("skill_name") and meta["skill_name"] not in seen_skills:
                 seen_skills.add(meta["skill_name"])
                 skills.append({"name": meta["skill_name"]})
-            # Parse generated file links — handle optional spaces and any link text
-            for match in re.finditer(r"\[[^\]]+\]\(\s*(/api/generated/([^\s)]+))\s*\)", m.content or ""):
-                url = match.group(1).strip()
-                fname = match.group(2).strip()
-                if url not in seen_out:
-                    seen_out.add(url)
-                    output_files.append({"filename": fname, "url": url})
+            _collect_generated_links(m.content, seen_out, output_files)
         elif isinstance(m, ToolMessage):
             name = getattr(m, "name", "") or ""
             skipped = bool((m.additional_kwargs or {}).get("skipped"))
+            # The generate_file result is the source of truth for what was
+            # created — the model's reply may reformat or omit the link.
+            if name == "generate_file" and not skipped:
+                _collect_generated_links(m.content, seen_out, output_files)
             if name and name not in seen_tools:
                 seen_tools.add(name)
                 tools.append({"id": name, "name": name, "detail": "", "status": "skipped" if skipped else "used"})
