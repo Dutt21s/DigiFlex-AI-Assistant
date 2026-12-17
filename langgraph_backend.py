@@ -7,11 +7,12 @@ from langgraph.graph.message import add_messages
 from datetime import datetime
 import sqlite3
 
-from shared_backend import llm, title_llm, search_tool, retrieve_documents
+from shared_backend import llm, title_llm, search_tool, retrieve_documents, load_attachment_text
 from file_gen_backend import generate_file
 import skills_backend
 import tool_policy_backend
 import context_backend
+import attachments
 
 tools = [search_tool, retrieve_documents, generate_file]
 tools_by_name = {t.name: t for t in tools}
@@ -45,7 +46,7 @@ def active_tools() -> list:
     return tool_policy_backend.allowed_tools(tools)
 
 
-def build_system_prompt(enabled_tools=None) -> SystemMessage:
+def build_system_prompt(enabled_tools=None, attached_files=None) -> SystemMessage:
     today = datetime.now().strftime("%A, %B %d, %Y")
     enabled = enabled_tools if enabled_tools is not None else active_tools()
     names = [t.name for t in enabled]
@@ -81,6 +82,7 @@ def build_system_prompt(enabled_tools=None) -> SystemMessage:
         "again later in the answer, copy its tag again at that point too. "
         "Do not add a separate 'Sources' section — the inline copied tags "
         "are the only citations needed.\n\n"
+        + attachments.system_prompt_section(attached_files or []) +
         "Beyond citations: reason first about whether a tool is actually "
         "needed — use one only when it would meaningfully improve "
         "accuracy, otherwise answer directly."
@@ -112,6 +114,11 @@ def skill_router_node(state: ChatState):
         return {"active_skill_id": None, "active_skill_confidence": None, "active_skill_trigger": None}
 
     match = skills_backend.match_skill(last_human.content)
+    # Skills don't see attached files yet, so a message with attachments is
+    # never routed to one by similarity ("analyse the file" matched
+    # data-analysis); only an explicit #skill mention still routes (DFX-99).
+    if match is not None and match[2] != "explicit" and attachments.attachments_of(last_human):
+        match = None
     if match is None:
         return {"active_skill_id": None, "active_skill_confidence": None, "active_skill_trigger": None}
 
@@ -146,10 +153,11 @@ def skill_execution_node(state: ChatState, config):
 def prepare_model_input(messages, enabled_tools) -> list[BaseMessage]:
     """System prompt + the history that fits the model's budget (DFX-10):
     tool results capped with a [truncated] marker, the latest human message
-    and its tool-call/tool-result pairs always kept."""
-    system = build_system_prompt(enabled_tools)
+    and its tool-call/tool-result pairs always kept. Files attached to a
+    message are inlined or named for the model (DFX-99)."""
+    system = build_system_prompt(enabled_tools, attachments.thread_attachments(messages))
     history = context_backend.build_model_input(
-        messages,
+        attachments.expand_messages(messages, load_attachment_text),
         max_tokens=context_backend.history_max_tokens(getattr(llm, "model_name", None)),
         reserved_tokens=context_backend.count_tokens([system]),
     )
@@ -301,6 +309,8 @@ def tools_node(state: ChatState, config):
     ai_idx = _last_ai_index(messages)
     answered = {m.tool_call_id for m in messages[ai_idx + 1:] if isinstance(m, ToolMessage)}
 
+    # In a thread with attached files, retrieve_documents searches only them.
+    config = attachments.scope_config(config, messages)
     results = []
     for tc in messages[ai_idx].tool_calls:
         if tc["id"] in answered:

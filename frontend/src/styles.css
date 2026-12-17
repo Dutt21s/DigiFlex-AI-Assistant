@@ -1966,3 +1966,5 @@ a.activity-item-title:hover { text-decoration: underline; }
 @keyframes attachment-spin { to { transform: rotate(360deg); } }
 .app-shell .composer-input .attachment-chips { margin-bottom: 10px; }
 @media (max-width: 420px) { .attachment-chip-name { max-width: 150px; } }
+.chat-message.user .attachment-chips { margin-bottom: 8px; }
+.chat-message.user .attachment-chip { padding-right: 10px; background: rgba(255,255,255,0.7); }

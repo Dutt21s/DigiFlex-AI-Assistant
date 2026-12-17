@@ -7,14 +7,14 @@ import { ChatSearchDialog } from "./components/ChatSearchDialog";
 import { AssistantMessage } from "./components/AssistantMessage";
 import { ApprovalCard } from "./components/ApprovalCard";
 import { UploadPopover } from "./components/UploadPopover";
-import { AttachmentChips, composeMessage } from "./components/AttachmentChips";
+import { AttachmentChips } from "./components/AttachmentChips";
 import { SpaceDialog } from "./components/SpaceDialog";
 import { KgViewerModal } from "./components/KgViewerModal";
 import { FileViewerDrawer } from "./components/FileViewerDrawer";
 import { ToolsDialog } from "./components/ToolsDialog";
 import SkillsWorkspace from "./components/skills/SkillsWorkspace";
 import { AgentPanel, EMPTY_ACTIVITY } from "./components/AgentPanel";
-import type { DocumentItem, Message, PendingApproval, ThreadActivity, ThreadSummary, ToolDecision } from "./types";
+import type { Attachment, DocumentItem, Message, PendingApproval, ThreadActivity, ThreadSummary, ToolDecision } from "./types";
 import * as Dialog from "@radix-ui/react-dialog";
 import { ArrowUp, Menu, PanelRight, Sparkles } from "lucide-react";
 
@@ -40,7 +40,7 @@ function AppInner() {
   // One composer state shared by the Home screen and the chat screen, so a
   // file attached on either is shown and sent with the next message.
   const [input, setInput] = useState("");
-  const [attachments, setAttachments] = useState<string[]>([]);
+  const [attachments, setAttachments] = useState<Attachment[]>([]);
   const [uploading, setUploading] = useState(false);
   const [busy, setBusy] = useState(false);
   const [workspaceError, setWorkspaceError] = useState("");
@@ -167,12 +167,13 @@ function AppInner() {
 
   async function sendMessage(text: string) {
     if (!canSend(text)) return;
-    const message = composeMessage(text, attachments);
+    const message = text.trim();
+    const files = attachments;
     const threadId = ensureThreadId();
-    setMessages((m) => [...m, { role: "user", content: message }]);
+    setMessages((m) => [...m, { role: "user", content: message, ...(files.length ? { attachments: files } : {}) }]);
     setInput("");
     setAttachments([]);
-    await runStream(api.streamChat(threadId, message), threadId);
+    await runStream(api.streamChat(threadId, message, files), threadId);
   }
 
   async function decideApproval(decisions: Record<string, ToolDecision>) {
@@ -225,7 +226,10 @@ function AppInner() {
     // Attach each file under the name the server saved it as: it may differ
     // from the local name (cleaned, or "report (2).pdf" for a repeat).
     try {
-      for (const file of Array.from(files)) attachFile((await api.uploadDocument(file)).filename);
+      for (const file of Array.from(files)) {
+        const saved = await api.uploadDocument(file);
+        attachFile({ file_id: saved.file_id, filename: saved.filename });
+      }
     } catch (error) {
       setWorkspaceError(error instanceof Error ? error.message : "The file could not be uploaded.");
     } finally {
@@ -234,12 +238,17 @@ function AppInner() {
     }
   }
 
-  function attachFile(filename: string) {
-    setAttachments((prev) => (prev.includes(filename) ? prev : [...prev, filename]));
+  function attachFile(file: Attachment) {
+    setAttachments((prev) => (prev.some((a) => a.file_id === file.file_id) ? prev : [...prev, file]));
   }
 
-  function removeAttachment(filename: string) {
-    setAttachments((prev) => prev.filter((name) => name !== filename));
+  function attachSpaceFile(filename: string) {
+    const doc = documents.find((d) => d.filename === filename);
+    if (doc) attachFile({ file_id: doc.file_id, filename: doc.filename });
+  }
+
+  function removeAttachment(fileId: string) {
+    setAttachments((prev) => prev.filter((a) => a.file_id !== fileId));
   }
 
   async function deleteDocument(filename: string) {
@@ -331,7 +340,7 @@ function AppInner() {
           canSend={canSend(input)}
           onSend={() => sendMessage(input)}
           onRemoveAttachment={removeAttachment}
-          onAttachSpaceFile={attachFile}
+          onAttachSpaceFile={attachSpaceFile}
           onNewChat={() => setActiveThreadId(crypto.randomUUID())}
           onSelectThread={switchThread}
           onOpenSpace={() => setSpaceOpen(true)}
@@ -454,7 +463,10 @@ function AppInner() {
               <>
                 {messages.map((m, i) =>
                   m.role === "user" ? (
-                    <div key={i} className="chat-message user">{m.content}</div>
+                    <div key={i} className="chat-message user">
+                      {m.attachments?.length ? <AttachmentChips attachments={m.attachments} /> : null}
+                      {m.content}
+                    </div>
                   ) : (
                     <div key={i} className="chat-message assistant">
                       <AssistantMessage text={m.content} documents={documents} />
@@ -504,7 +516,7 @@ function AppInner() {
                 <UploadPopover
                   documents={documents}
                   onUploadFiles={(files) => uploadFiles(files)}
-                  onAttachSpaceFile={attachFile}
+                  onAttachSpaceFile={attachSpaceFile}
                 />
                 <button
                   type="submit"

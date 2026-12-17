@@ -1,4 +1,5 @@
 import type {
+  Attachment,
   ChatEvent,
   DocumentItem,
   KgBuildEvent,
@@ -13,20 +14,22 @@ import type {
   ToolPolicy,
 } from "./types";
 
+async function errorFrom(res: Response): Promise<Error> {
+  const text = await res.text().catch(() => "");
+  // FastAPI errors are {"detail": "..."}; show just the message.
+  let message = text;
+  try {
+    const detail = JSON.parse(text)?.detail;
+    if (typeof detail === "string") message = detail;
+  } catch {
+    /* not JSON */
+  }
+  return new Error(message.slice(0, 300) || `Request failed (${res.status})`);
+}
+
 async function req<T>(path: string, init?: RequestInit): Promise<T> {
   const res = await fetch(path, init);
-  if (!res.ok) {
-    const text = await res.text().catch(() => "");
-    // FastAPI errors are {"detail": "..."}; show just the message.
-    let message = text;
-    try {
-      const detail = JSON.parse(text)?.detail;
-      if (typeof detail === "string") message = detail;
-    } catch {
-      /* not JSON */
-    }
-    throw new Error(message.slice(0, 300) || `Request failed (${res.status})`);
-  }
+  if (!res.ok) throw await errorFrom(res);
   const ct = res.headers.get("content-type") || "";
   return ct.includes("application/json") ? ((await res.json()) as T) : (undefined as T);
 }
@@ -40,6 +43,7 @@ async function* streamSSE<T>(path: string, body: unknown): AsyncGenerator<T> {
     headers: { "Content-Type": "application/json" },
     body: JSON.stringify(body),
   });
+  if (!res.ok) throw await errorFrom(res);
   if (!res.body) throw new Error("No response stream");
 
   const reader = res.body.getReader();
@@ -62,8 +66,8 @@ async function* streamSSE<T>(path: string, body: unknown): AsyncGenerator<T> {
   }
 }
 
-export const streamChat = (threadId: string, message: string) =>
-  streamSSE<ChatEvent>("/api/chat/stream", { thread_id: threadId, message });
+export const streamChat = (threadId: string, message: string, attachments: Attachment[] = []) =>
+  streamSSE<ChatEvent>("/api/chat/stream", { thread_id: threadId, message, attachments });
 
 // One decision per pending tool call, keyed by tool_call_id.
 export const streamApprove = (threadId: string, decisions: Record<string, ToolDecision>) =>
@@ -98,7 +102,7 @@ export const getDocuments = () => req<DocumentItem[]>("/api/documents");
 export const uploadDocument = (file: File) => {
   const form = new FormData();
   form.append("file", file);
-  return req<{ filename: string; rag_chunks: number }>("/api/documents", {
+  return req<{ filename: string; file_id: string; rag_chunks: number }>("/api/documents", {
     method: "POST",
     body: form,
   });

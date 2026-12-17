@@ -70,6 +70,16 @@ streamlit run streamlit_frontend.py
 
 ---
 
+## Tests and evals
+
+```bash
+.venv/bin/python -m unittest discover -s tests      # backend unit tests (no network)
+cd frontend && npm run test:e2e                      # Playwright, backend mocked
+.venv/bin/python evals/attached_files_eval.py -v     # real model; needs OPENAI_API_KEY
+```
+
+The eval runs in a temporary folder, so it never touches your chats or Space.
+
 ## How each feature works, briefly
 
 **Chat streaming.** `langgraph_backend.chat_node` streams tokens through
@@ -101,6 +111,14 @@ an LLM-based semantic pass (abbreviations, reworded names) for entity
 types with enough distinct names to be worth checking.
 
 ---
+
+**Attached files (DFX-99).** A message's attachments travel as
+`attachments: [{file_id, filename}]` and are stored on the HumanMessage.
+Small files are inlined into the model input (up to
+`ATTACHMENT_INLINE_MAX_TOKENS`, default 15000, per message); larger ones are
+searched with `retrieve_documents`, which in a thread with attachments
+searches only those files. A message with attachments is not routed to a
+skill by similarity, only by an explicit `#skill` mention.
 
 ## Known operational notes
 
