@@ -461,14 +461,35 @@ def documents_download(filename: str):
     return FileResponse(path, filename=filename)
 
 
+# Types the file viewer may load inline (?inline=1), with the headers each is
+# served under (DFX-72). Everything else is always an attachment.
+_INLINE_TYPES = {
+    ".pdf": ("application/pdf", {}),
+    ".txt": ("text/plain; charset=utf-8", {"Content-Security-Policy": "sandbox; default-src 'none'"}),
+    # Generated pages keep their own scripts (charts etc.), but `sandbox
+    # allow-scripts` gives them an opaque origin and connect-src/form-action
+    # 'none' cut them off from the network and the API (plan in DFX-12).
+    ".html": ("text/html; charset=utf-8", {"Content-Security-Policy": (
+        "sandbox allow-scripts; default-src 'none'; "
+        "script-src 'unsafe-inline' https://cdn.jsdelivr.net https://cdnjs.cloudflare.com https://unpkg.com; "
+        "style-src 'unsafe-inline' https:; img-src data: blob: https:; font-src data: https:; "
+        "connect-src 'none'; form-action 'none'; base-uri 'none'")}),
+}
+
+
 @app.get("/api/generated/{filename}")
-def generated_download(filename: str):
+def generated_download(filename: str, inline: bool = False):
     try:
         path = resolve_inside(GENERATED_DIR, filename)
     except FileNotFoundError:
         raise HTTPException(404, "Generated file not found")
     if not path.is_file():
         raise HTTPException(404, "Generated file not found")
+    inline_type = _INLINE_TYPES.get(path.suffix.lower()) if inline else None
+    if inline_type:
+        media_type, extra = inline_type
+        return FileResponse(path, filename=path.name, media_type=media_type, content_disposition_type="inline",
+                            headers={"X-Content-Type-Options": "nosniff", **extra})
     return FileResponse(path, filename=path.name)
 
 
