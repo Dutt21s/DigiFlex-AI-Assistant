@@ -25,6 +25,9 @@ NEO4J_DATABASE=neo4j
 # cut with a visible "[truncated …]" marker.
 CONTEXT_HISTORY_MAX_TOKENS=64000
 CONTEXT_TOOL_RESULT_MAX_TOKENS=6000
+
+# Optional — largest file Space accepts, in MB (DFX-11). Default 50.
+MAX_UPLOAD_MB=50
 ```
 
 ### 2. Python backend
@@ -126,6 +129,12 @@ types with enough distinct names to be worth checking.
   from its result, and an oversized tool result is truncated (with a
   marker) rather than pushing the question out. Only the model input is
   truncated; the full result stays in the saved thread.
+- **Uploaded files are stored under generated names** (DFX-11):
+  `uploaded_docs/<uuid><ext>`, with the original name kept only in the
+  `documents` table. Names are reduced to a safe base name, only the RAG
+  loader types are accepted, a repeated name is saved as `name (2).ext`,
+  and every download/delete/KG/`analyze_data` path is looked up in the
+  registry and checked to stay inside its folder.
 - **FAISS has no targeted delete.** Removing a single document from Space
   removes it from the registry and disk, but its embedded chunks remain
   searchable until "Clear all documents" rebuilds the index from scratch.

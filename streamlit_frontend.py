@@ -4,7 +4,7 @@ import re
 import os
 from langgraph.types import Command
 from documents_backend import (
-    upload_and_register, list_documents, remove_document, clear_all_documents,
+    save_and_register, list_documents, remove_document, clear_all_documents,
 )
 from tasks_backend import (
     list_tasks, get_task, save_task, update_task, delete_task,
@@ -219,8 +219,8 @@ def do_upload(filename, file_bytes):
     if filename in {d['filename'] for d in list_documents()}:
         return
     try:
-        num_chunks = upload_and_register(filename, file_bytes)
-        st.session_state['upload_msg'] = ("success", f"Indexed '{filename}' ({num_chunks} chunks)")
+        saved_name, num_chunks = save_and_register(filename, file_bytes)
+        st.session_state['upload_msg'] = ("success", f"Indexed '{saved_name}' ({num_chunks} chunks)")
     except Exception as e:
         st.session_state['upload_msg'] = ("error", f"Failed to index '{filename}': {e}")
 
