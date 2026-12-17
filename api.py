@@ -30,14 +30,14 @@ from langgraph_backend import chatbot, delete_thread, maybe_generate_title, retr
 from documents_backend import (
     audit_stored_paths,
     clear_all_documents,
-    file_id_for,
     find_document,
     get_document_path,
     remove_document,
     list_documents,
-    reindex_unreadable,
+    register_upload,
+    set_source_thread,
+    space_maintenance,
     store_upload,
-    upload_and_register,
 )
 from attachments import MAX_ATTACHMENTS_PER_MESSAGE, attachments_of
 from safe_paths import UploadTooLarge, max_upload_bytes, resolve_inside
@@ -226,6 +226,7 @@ def chat_stream(body: ChatMessageIn):
     if not body.message.strip() and not files:
         raise HTTPException(400, "The message is empty.")
     kwargs = {"attachments": files} if files else {}
+    set_source_thread([f["filename"] for f in files], body.thread_id)
     graph_input = {"messages": [HumanMessage(content=body.message, additional_kwargs=kwargs)]}
     return StreamingResponse(
         _stream_graph_events(graph_input, body.thread_id), media_type="text/event-stream"
@@ -473,7 +474,7 @@ async def limit_upload_size(request: Request, call_next):
 audit_stored_paths()
 # Index files that gave no text before Markdown/OCR conversion (DFX-106),
 # in the background: OCR can take a few seconds per page.
-threading.Thread(target=reindex_unreadable, daemon=True, name="reindex-unreadable").start()
+threading.Thread(target=space_maintenance, daemon=True, name="space-maintenance").start()
 
 
 @app.post("/api/documents")
@@ -488,10 +489,11 @@ def documents_upload(file: UploadFile = File(...)):
     except ValueError as e:
         raise HTTPException(400, str(e))
     try:
-        name, num_chunks = upload_and_register(display_name, path)
+        doc = register_upload(display_name, path)
     except Exception as e:
         raise HTTPException(400, f"Couldn't read '{display_name}': {e}")
-    return {"filename": name, "file_id": file_id_for(path), "rag_chunks": num_chunks, "readable": num_chunks > 0}
+    # A file already in Space (same content) comes back as that entry (DFX-102).
+    return {**doc, "readable": doc["rag_chunks"] > 0}
 
 
 @app.get("/api/documents/{filename}/download")

@@ -88,7 +88,7 @@ export function AttachmentTray({
         let status: string;
         if (f.status === "uploading") status = pct < 100 ? `Uploading ${pct}%` : "Reading file…";
         else if (f.status === "failed") status = f.error || "Upload failed";
-        else status = f.warning ? `${formatSize(f.size)} · No text found` : formatSize(f.size);
+        else status = [formatSize(f.size), f.warning ? "No text found" : "", f.note ?? ""].filter(Boolean).join(" · ");
         return (
           <li
             key={f.key}

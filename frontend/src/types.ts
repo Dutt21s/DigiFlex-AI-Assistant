@@ -15,6 +15,7 @@ export interface ComposerFile {
   progress: number; // 0–1 of bytes sent
   error?: string; // server message when failed
   warning?: string; // ready, but no text could be read
+  note?: string; // e.g. "Already in Space" for a duplicate (DFX-102)
   file_id?: string; // set when ready
   filename?: string; // name saved in Space (may differ, e.g. "report (2).pdf")
   file?: File; // kept for retry
@@ -77,6 +78,10 @@ export interface ToolDecisionRecord {
 export interface DocumentItem {
   filename: string;
   file_id: string;
+  type?: string; // extension, e.g. "pdf"
+  size?: number | null;
+  status?: "ready" | "no_text";
+  source_thread_id?: string | null; // chat it was first sent in (DFX-102)
   file_path: string;
   uploaded_at: string;
   rag_chunks: number;

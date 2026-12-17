@@ -244,8 +244,8 @@ class DownloadTest(ApiTestBase):
 
     def test_document_download_refuses_tampered_row(self):
         conn = docs._get_conn()
-        conn.execute("INSERT INTO documents VALUES ('x.txt', ?, '2026-01-01', 0)", (os.path.join(self.root, "secret.txt"),))
-        conn.execute("INSERT INTO documents VALUES ('y.txt', 'uploaded_docs/../secret.txt', '2026-01-01', 0)")
+        conn.execute("INSERT INTO documents (filename, file_path, uploaded_at, rag_chunks) VALUES ('x.txt', ?, '2026-01-01', 0)", (os.path.join(self.root, "secret.txt"),))
+        conn.execute("INSERT INTO documents (filename, file_path, uploaded_at, rag_chunks) VALUES ('y.txt', 'uploaded_docs/../secret.txt', '2026-01-01', 0)")
         conn.commit()
         conn.close()
         for name in ("x.txt", "y.txt"):
@@ -334,7 +334,7 @@ class DownloadTest(ApiTestBase):
 class LookupTest(ApiTestBase):
     def test_delete_tampered_row_keeps_outside_file(self):
         conn = docs._get_conn()
-        conn.execute("INSERT INTO documents VALUES ('x.txt', ?, '2026-01-01', 0)", (os.path.join(self.root, "api.py"),))
+        conn.execute("INSERT INTO documents (filename, file_path, uploaded_at, rag_chunks) VALUES ('x.txt', ?, '2026-01-01', 0)", (os.path.join(self.root, "api.py"),))
         conn.commit()
         conn.close()
         self.assertEqual(self.client.delete("/api/documents/x.txt").status_code, 200)
@@ -392,7 +392,7 @@ class AttachmentApiTest(ApiTestBase):
 
     def test_attachments_resolve_by_id_to_the_current_name(self):
         self.upload("notes.txt")
-        second = self.upload("notes.txt").json()  # saved as "notes (2).txt"
+        second = self.upload("notes.txt", body=b"different notes").json()  # saved as "notes (2).txt"
         resolved = api._resolve_attachments([api.AttachmentIn(file_id=second["file_id"], filename="notes.txt")])
         self.assertEqual(resolved, [{"file_id": second["file_id"], "filename": "notes (2).txt"}])
         by_name = api._resolve_attachments([api.AttachmentIn(filename="notes.txt")])
@@ -501,13 +501,109 @@ class ViewFileApiTest(ApiTestBase):
 
     def test_tampered_row_outside_space_is_not_served(self):
         conn = docs._get_conn()
-        conn.execute("INSERT INTO documents VALUES ('x.txt', ?, '2026-01-01', 0)", (os.path.join(self.root, "secret.txt"),))
+        conn.execute("INSERT INTO documents (filename, file_path, uploaded_at, rag_chunks) VALUES ('x.txt', ?, '2026-01-01', 0)", (os.path.join(self.root, "secret.txt"),))
         conn.commit()
         conn.close()
         for url in ("/api/files/secret?inline=1", "/api/files/secret/text", "/api/files/secret"):
             r = self.client.get(url)
             self.assertEqual(r.status_code, 404, url)
             self.assertNotIn("top secret", r.text)
+
+
+
+class SpaceRegistryTest(ApiTestBase):
+    """DFX-102: Space metadata, duplicates, source chat, deletes leave search."""
+
+    def indexed_sources(self):
+        vs = shared.vectorstore
+        return set() if vs is None else {d.metadata["source"] for d in vs.docstore._dict.values()}
+
+    def test_list_has_type_size_status_and_source(self):
+        self.upload("notes.txt", body=b"Policy DX-4471 covers the scooter.")
+        (d,) = self.client.get("/api/documents").json()
+        self.assertEqual((d["type"], d["size"], d["status"], d["source_thread_id"]), ("txt", 34, "ready", None))
+        self.assertEqual(len(docs.list_documents()[0]["file_id"]), 32)
+
+    def test_same_content_twice_is_one_entry(self):
+        first = self.upload("notes.txt", body=b"same bytes here").json()
+        again = self.upload("copy of notes.txt", body=b"same bytes here").json()
+        self.assertFalse(first["duplicate"])
+        self.assertTrue(again["duplicate"])
+        self.assertEqual((again["file_id"], again["filename"]), (first["file_id"], "notes.txt"))
+        self.assertEqual(len(self.client.get("/api/documents").json()), 1)
+        self.assertEqual(self.stored_files(), [first["file_id"] + ".txt"])  # the copy was discarded
+
+    def test_different_content_same_name_is_kept_apart(self):
+        self.upload("notes.txt", body=b"version one")
+        second = self.upload("notes.txt", body=b"version two").json()
+        self.assertEqual(second["filename"], "notes (2).txt")
+        self.assertEqual(len(self.client.get("/api/documents").json()), 2)
+
+    def test_first_chat_a_file_is_sent_in_becomes_its_source(self):
+        fid = self.upload("notes.txt").json()["file_id"]
+        with mock.patch.object(api, "_stream_graph_events", lambda graph_input, thread_id: iter(())):
+            for thread in ("thread-a", "thread-b"):
+                r = self.client.post("/api/chat/stream", json={
+                    "thread_id": thread, "message": "summarise", "attachments": [{"file_id": fid}]})
+                self.assertEqual(r.status_code, 200)
+        self.assertEqual(self.client.get("/api/documents").json()[0]["source_thread_id"], "thread-a")
+
+    def test_deleting_a_file_removes_it_from_search(self):
+        self.upload("keep.txt", body=b"The garden has roses and tulips.")
+        self.upload("gone.txt", body=b"The scooter registration number is MH02 4471.")
+        self.assertEqual(self.indexed_sources(), {"keep.txt", "gone.txt"})
+        self.client.delete("/api/documents/gone.txt")
+        self.assertEqual(self.indexed_sources(), {"keep.txt"})
+        found = shared.search_documents("scooter registration number", k=4)
+        self.assertNotIn("gone.txt", {d.metadata["source"] for d in found})
+        # The saved index on disk agrees.
+        from langchain_community.vectorstores import FAISS
+        reloaded = FAISS.load_local(shared.FAISS_INDEX_DIR, shared.embeddings, allow_dangerous_deserialization=True)
+        self.assertEqual({d.metadata["source"] for d in reloaded.docstore._dict.values()}, {"keep.txt"})
+
+    def test_deleting_the_last_file_empties_the_index(self):
+        self.upload("only.txt", body=b"Just one file.")
+        self.client.delete("/api/documents/only.txt")
+        self.assertIsNone(shared.vectorstore)
+
+    def test_startup_purges_chunks_of_files_deleted_before(self):
+        self.upload("keep.txt", body=b"The garden has roses.")
+        ghost = os.path.join(self.root, "ghost.txt")
+        with open(ghost, "w") as f:
+            f.write("Old deleted file about invoices.")
+        shared.ingest_file(ghost, source_name="ghost.txt")  # chunks with no Space entry
+        self.assertIn("ghost.txt", self.indexed_sources())
+        docs.space_maintenance()
+        self.assertEqual(self.indexed_sources(), {"keep.txt"})
+
+    def test_chunks_under_an_old_name_are_rebuilt_under_the_current_one(self):
+        r = self.upload("Resume.pdf.txt", body=b"Jane Doe, product manager, ten years.").json()
+        path = docs.get_document_path(r["filename"])
+        # Simulate chunks indexed under an older label (e.g. before DFX-11).
+        docs.shared_backend.remove_from_index(r["filename"])
+        shared.ingest_file(path, source_name="uploaded_docs/old-label.txt")
+        docs.space_maintenance()
+        self.assertEqual(self.indexed_sources(), {r["filename"]})
+        found = shared.search_documents("product manager", k=1)
+        self.assertEqual(found[0].metadata["source"], r["filename"])
+
+    def test_backfill_and_migration_of_old_rows(self):
+        conn = sqlite3.connect(docs.DOCS_DB_PATH)
+        conn.execute("DROP TABLE IF EXISTS documents")
+        conn.execute("CREATE TABLE documents (filename TEXT PRIMARY KEY, file_path TEXT NOT NULL, "
+                     "uploaded_at TEXT NOT NULL, rag_chunks INTEGER DEFAULT 0)")
+        path = os.path.join(UPLOAD_DIR, "a" * 32 + ".txt")
+        with open(path, "wb") as f:
+            f.write(b"legacy")
+        conn.execute("INSERT INTO documents VALUES ('legacy.txt', ?, '2025-01-01', 1)", (path,))
+        conn.commit()
+        conn.close()
+        (d,) = docs.list_documents()  # columns added on open
+        self.assertEqual((d["size"], d["source_thread_id"]), (6, None))
+        self.assertEqual(docs.backfill_metadata(), 1)
+        again = self.upload("legacy copy.txt", body=b"legacy").json()
+        self.assertTrue(again["duplicate"])
+        self.assertEqual(again["filename"], "legacy.txt")
 
 
 if __name__ == "__main__":

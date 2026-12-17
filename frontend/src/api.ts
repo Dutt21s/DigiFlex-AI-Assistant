@@ -102,7 +102,7 @@ export const getDocuments = () => req<DocumentItem[]>("/api/documents");
 export const uploadDocument = (file: File) => {
   const form = new FormData();
   form.append("file", file);
-  return req<{ filename: string; file_id: string; rag_chunks: number; readable?: boolean }>("/api/documents", {
+  return req<UploadResult>("/api/documents", {
     method: "POST",
     body: form,
   });
@@ -112,6 +112,7 @@ export interface UploadResult {
   file_id: string;
   rag_chunks: number;
   readable?: boolean;
+  duplicate?: boolean; // same content was already in Space; this is that entry (DFX-102)
 }
 
 /** Upload one file to Space, reporting progress (0–1) as bytes are sent.
