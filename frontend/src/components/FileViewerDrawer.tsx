@@ -2,19 +2,26 @@ import { useEffect, useRef, useState } from "react";
 import { Download, X, FileText, FileSpreadsheet, Presentation, Archive, File } from "lucide-react";
 
 interface Props {
-  url: string;       // e.g. /api/generated/resume.pdf
+  url: string;       // e.g. /api/generated/resume.pdf or /api/files/<file_id>
   filename: string;
   onClose: () => void;
+  /** A Space file: `${url}/text` serves its extracted Markdown (DFX-107). */
+  extractedText?: boolean;
 }
 
-type PreviewMode = "pdf" | "html" | "text" | "csv-table" | "docx" | "server-preview" | "icon-only";
+type PreviewMode =
+  | "pdf" | "html" | "text" | "csv-table" | "docx" | "server-preview" | "image" | "extracted-text" | "icon-only";
+
+const IMAGE_EXTS = ["png", "jpg", "jpeg", "webp", "gif", "bmp"];
 
 function ext(filename: string) {
   return filename.split(".").pop()?.toLowerCase() ?? "";
 }
 
-function previewMode(filename: string): PreviewMode {
+function previewMode(filename: string, extractedText = false): PreviewMode {
   const e = ext(filename);
+  if (IMAGE_EXTS.includes(e)) return "image";
+  if (["md", "json", "tsv"].includes(e)) return "text";
   // Loaded from the inline view (?inline=1), DFX-72.
   if (e === "pdf") return "pdf";
   if (e === "html") return "html";
@@ -24,7 +31,8 @@ function previewMode(filename: string): PreviewMode {
   if (e === "docx") return "docx";
   // Rendered to HTML by the backend (DFX-68).
   if (e === "xlsx" || e === "pptx" || e === "zip") return "server-preview";
-  return "icon-only";
+  // Anything else in Space (e.g. TIFF scans): show the text read from it.
+  return extractedText ? "extracted-text" : "icon-only";
 }
 
 function inlineUrl(url: string) {
@@ -168,12 +176,27 @@ function DocxPreview({ url, filename }: { url: string; filename: string }) {
   );
 }
 
-export function FileViewerDrawer({ url, filename, onClose }: Props) {
-  const mode = previewMode(filename);
+export function FileViewerDrawer({ url, filename, onClose, extractedText = false }: Props) {
+  const mode = previewMode(filename, extractedText);
+  const closeRef = useRef<HTMLButtonElement>(null);
+  // App re-renders on every streamed token; keep the latest onClose in a ref
+  // so this effect runs once and focus isn't pulled back while answers stream.
+  const onCloseRef = useRef(onClose);
+  onCloseRef.current = onClose;
+
+  // Esc closes the viewer; focus starts on Close so the keyboard can reach it.
+  useEffect(() => {
+    closeRef.current?.focus();
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === "Escape") onCloseRef.current();
+    };
+    window.addEventListener("keydown", onKey);
+    return () => window.removeEventListener("keydown", onKey);
+  }, []);
 
   return (
     <div className="fv-overlay" onClick={onClose}>
-      <aside className="fv-drawer" onClick={(e) => e.stopPropagation()}>
+      <aside className="fv-drawer" role="dialog" aria-modal="true" aria-label={`Viewing ${filename}`} onClick={(e) => e.stopPropagation()}>
         <div className="fv-header">
           <span className="fv-title" title={filename}>{filename}</span>
           <a
@@ -184,7 +207,7 @@ export function FileViewerDrawer({ url, filename, onClose }: Props) {
           >
             <Download size={14} /> Download
           </a>
-          <button className="icon-button fv-close" onClick={onClose} aria-label="Close">
+          <button ref={closeRef} className="icon-button fv-close" onClick={onClose} aria-label="Close">
             <X size={18} />
           </button>
         </div>
@@ -204,6 +227,14 @@ export function FileViewerDrawer({ url, filename, onClose }: Props) {
           )}
           {mode === "text" && (
             <iframe className="fv-iframe" src={inlineUrl(url)} title={filename} sandbox="" />
+          )}
+          {mode === "image" && (
+            <div className="fv-image-wrap">
+              <img className="fv-image" src={inlineUrl(url)} alt={filename} />
+            </div>
+          )}
+          {mode === "extracted-text" && (
+            <iframe className="fv-iframe" src={`${url}/text`} title={`Text read from ${filename}`} sandbox="" />
           )}
           {mode === "csv-table" && <CsvTable url={url} />}
           {mode === "docx" && <DocxPreview key={url} url={url} filename={filename} />}

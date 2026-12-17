@@ -66,7 +66,7 @@ function AppInner() {
   const [kgBuilding, setKgBuilding] = useState<KgBuildingState>({});
   const [kgErrors, setKgErrors] = useState<Record<string, string>>({});
   const [kgViewerFile, setKgViewerFile] = useState<string | null>(null);
-  const [viewerFile, setViewerFile] = useState<{ url: string; filename: string } | null>(null);
+  const [viewerFile, setViewerFile] = useState<{ url: string; filename: string; extractedText?: boolean } | null>(null);
 
   const [spaceOpen, setSpaceOpen] = useState(false);
   const [toolsOpen, setToolsOpen] = useState(false);
@@ -284,6 +284,21 @@ function AppInner() {
     startUpload(key, f.file);
   }
 
+  /** Open an attached (Space) file in the viewer (DFX-107). Old messages
+   *  only know the file's name, so it is looked up in Space. */
+  async function openAttachment(file: Attachment) {
+    let id = file.file_id;
+    if (!id) {
+      const find = (docs: DocumentItem[]) => docs.find((d) => d.filename === file.filename)?.file_id;
+      id = find(documents) ?? find(await api.getDocuments().catch(() => documents)) ?? "";
+    }
+    if (!id) {
+      setWorkspaceError(`"${file.filename}" is no longer in Space, so it can't be opened.`);
+      return;
+    }
+    setViewerFile({ url: `/api/files/${encodeURIComponent(id)}`, filename: file.filename, extractedText: true });
+  }
+
   function removeFile(key: string) {
     uploadAborts.current.get(key)?.(); // cancel an upload still in progress
     setComposerFiles((prev) => prev.filter((f) => f.key !== key));
@@ -378,6 +393,7 @@ function AppInner() {
           onAddFiles={addFiles}
           onRemoveFile={removeFile}
           onRetryFile={retryFile}
+          onOpenFile={openAttachment}
           onNewChat={() => setActiveThreadId(crypto.randomUUID())}
           onSelectThread={switchThread}
           onOpenSpace={() => setSpaceOpen(true)}
@@ -400,6 +416,14 @@ function AppInner() {
           />
         )}
         {kgViewerFile && <KgViewerModal filename={kgViewerFile} onClose={() => setKgViewerFile(null)} />}
+        {viewerFile && (
+          <FileViewerDrawer
+            url={viewerFile.url}
+            filename={viewerFile.filename}
+            extractedText={viewerFile.extractedText}
+            onClose={() => setViewerFile(null)}
+          />
+        )}
       </>
     );
   }
@@ -499,7 +523,7 @@ function AppInner() {
               <>
                 {messages.map((m, i) =>
                   m.role === "user" ? (
-                    <UserMessage key={i} message={m} />
+                    <UserMessage key={i} message={m} onOpenFile={openAttachment} />
                   ) : (
                     <div key={i} className="chat-message assistant">
                       <AssistantMessage text={m.content} documents={documents} />
@@ -530,7 +554,7 @@ function AppInner() {
                 sendMessage(input);
               }}
             >
-              <AttachmentTray files={composerFiles} onRemove={removeFile} onRetry={retryFile} />
+              <AttachmentTray files={composerFiles} onRemove={removeFile} onRetry={retryFile} onOpen={openAttachment} />
               <textarea
                 onPaste={chatDrop.onPaste}
                 id="chat-message-input"
@@ -571,6 +595,7 @@ function AppInner() {
             activity={shownActivity}
             documents={documents}
             onOpenFile={(url, filename) => setViewerFile({ url, filename })}
+            onOpenUpload={(filename) => openAttachment({ file_id: "", filename })}
           />
         </aside>
       )}
@@ -586,6 +611,10 @@ function AppInner() {
                 setActivityOpen(false);
                 setViewerFile({ url, filename });
               }}
+              onOpenUpload={(filename) => {
+                setActivityOpen(false);
+                openAttachment({ file_id: "", filename });
+              }}
             />
           </Dialog.Content>
         </Dialog.Portal>
@@ -595,6 +624,7 @@ function AppInner() {
         <FileViewerDrawer
           url={viewerFile.url}
           filename={viewerFile.filename}
+          extractedText={viewerFile.extractedText}
           onClose={() => setViewerFile(null)}
         />
       )}
@@ -619,13 +649,13 @@ function AppInner() {
 
 /** A user message: its files as chips, then its text. Old messages carried
  *  files as "[File: name]" text; those show as chips too. */
-function UserMessage({ message }: { message: Message }) {
+function UserMessage({ message, onOpenFile }: { message: Message; onOpenFile: (file: Attachment) => void }) {
   const legacy = message.attachments?.length ? null : splitLegacyFileTags(message.content);
   const files = message.attachments?.length ? message.attachments : legacy!.attachments;
   const text = legacy ? legacy.text : message.content;
   return (
     <div className="chat-message user">
-      <AttachmentChips attachments={files} />
+      <AttachmentChips attachments={files} onOpen={onOpenFile} />
       {text}
     </div>
   );
