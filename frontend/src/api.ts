@@ -101,6 +101,8 @@ export const uploadDocument = (file: File) => {
     body: form,
   });
 };
+export const getLimits = () => req<{ max_upload_bytes: number; too_large_message: string }>("/api/limits");
+
 export interface UploadResult {
   filename: string;
   file_id: string;

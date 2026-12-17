@@ -8,7 +8,8 @@ export default defineConfig({
   server: {
     proxy: {
       "/api": {
-        target: "http://127.0.0.1:8000",
+        // API_TARGET points the end-to-end tests at their own backend (DFX-104).
+        target: process.env.API_TARGET ?? "http://127.0.0.1:8000",
         changeOrigin: true,
       },
     },

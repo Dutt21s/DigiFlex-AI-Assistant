@@ -41,6 +41,8 @@ function AppInner() {
   const [input, setInput] = useState("");
   const [composerFiles, setComposerFiles] = useState<ComposerFile[]>([]);
   const uploadAborts = useRef(new Map<string, () => void>());
+  // The server's upload limit: too-large files are refused before sending (DFX-104).
+  const [uploadLimit, setUploadLimit] = useState<{ bytes: number; message: string } | null>(null);
   const [busy, setBusy] = useState(false);
   const [workspaceError, setWorkspaceError] = useState("");
 
@@ -106,6 +108,7 @@ function AppInner() {
     api.getDocuments().then(setDocuments).catch(() => {});
     api.getKgConfig().then((c) => setKgConfigured(c.configured)).catch(() => {});
     api.getKgFilenames().then((r) => setKgBuilt(new Set(r.filenames))).catch(() => {});
+    api.getLimits().then((l) => setUploadLimit({ bytes: l.max_upload_bytes, message: l.too_large_message })).catch(() => {});
   }, []);
 
   useEffect(() => {
@@ -299,16 +302,15 @@ function AppInner() {
   }
 
   function addFiles(files: File[]) {
-    const added: ComposerFile[] = files.map((file) => ({
-      key: crypto.randomUUID(),
-      name: file.name || "pasted file",
-      size: file.size,
-      status: "uploading",
-      progress: 0,
-      file,
-    }));
+    const added: ComposerFile[] = files.map((file) => {
+      const base = { key: crypto.randomUUID(), name: file.name || "pasted file", size: file.size, progress: 0 };
+      // Too large: say so now, without sending it (retrying wouldn't help).
+      if (uploadLimit && file.size > uploadLimit.bytes)
+        return { ...base, status: "failed" as const, error: uploadLimit.message };
+      return { ...base, status: "uploading" as const, file };
+    });
     setComposerFiles((prev) => [...prev, ...added]);
-    added.forEach((f) => startUpload(f.key, f.file!));
+    added.forEach((f) => f.status === "uploading" && startUpload(f.key, f.file!));
   }
 
   function retryFile(key: string) {

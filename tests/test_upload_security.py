@@ -213,6 +213,12 @@ class UploadTest(ApiTestBase):
         self.assertIn("50 MB", r.json()["detail"])
         self.assertEqual(self.stored_files(), [])
 
+    def test_limits_endpoint_matches_the_server_check(self):
+        with mock.patch.dict(os.environ, {"MAX_UPLOAD_MB": "3"}):
+            body = self.client.get("/api/limits").json()
+        self.assertEqual(body["max_upload_bytes"], 3 * MB)
+        self.assertEqual(body["too_large_message"], "The file is larger than the 3 MB upload limit.")
+
     def test_limit_from_env(self):
         with mock.patch.dict(os.environ, {"MAX_UPLOAD_MB": "1"}):
             r = self.upload("two.txt", b"a" * (2 * MB))
