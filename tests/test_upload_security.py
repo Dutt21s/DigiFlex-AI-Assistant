@@ -272,6 +272,36 @@ class DownloadTest(ApiTestBase):
         with self.assertRaises(FileNotFoundError):
             safe_paths.resolve_inside(GENERATED_DIR, os.path.join("..", "api.py"))
 
+    # ---------- DFX-72: inline view for the file viewer ----------
+
+    def test_generated_inline_view(self):
+        for name, body in (("doc.pdf", b"%PDF-1.4"), ("page.html", b"<script>x</script>"), ("notes.txt", b"hi"),
+                           ("deck.pptx", b"PK")):
+            with open(os.path.join(GENERATED_DIR, name), "wb") as f:
+                f.write(body)
+        # Download stays an attachment for every type.
+        for name in ("doc.pdf", "page.html", "notes.txt", "deck.pptx"):
+            r = self.client.get(f"/api/generated/{name}")
+            self.assertTrue(r.headers["content-disposition"].startswith("attachment"), name)
+        pdf = self.client.get("/api/generated/doc.pdf?inline=1")
+        self.assertTrue(pdf.headers["content-disposition"].startswith("inline"))
+        self.assertEqual(pdf.headers["content-type"], "application/pdf")
+        html = self.client.get("/api/generated/page.html?inline=1")
+        self.assertTrue(html.headers["content-disposition"].startswith("inline"))
+        csp = html.headers["content-security-policy"]
+        self.assertTrue(csp.startswith("sandbox allow-scripts;"))
+        self.assertIn("connect-src 'none'", csp)
+        self.assertIn("form-action 'none'", csp)
+        self.assertEqual(html.headers["x-content-type-options"], "nosniff")
+        txt = self.client.get("/api/generated/notes.txt?inline=1")
+        self.assertTrue(txt.headers["content-type"].startswith("text/plain"))
+        self.assertIn("sandbox", txt.headers["content-security-policy"])
+        # Types without an inline view ignore the flag.
+        self.assertTrue(self.client.get("/api/generated/deck.pptx?inline=1")
+                        .headers["content-disposition"].startswith("attachment"))
+        # The traversal guard still applies.
+        self.assertEqual(self.client.get("/api/generated/..%2Fapi.py?inline=1").status_code, 404)
+
     # ---------- DFX-68: previews ----------
 
     def test_generated_preview(self):

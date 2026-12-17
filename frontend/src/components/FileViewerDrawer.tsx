@@ -7,7 +7,7 @@ interface Props {
   onClose: () => void;
 }
 
-type PreviewMode = "iframe" | "csv-table" | "docx" | "server-preview" | "icon-only";
+type PreviewMode = "pdf" | "html" | "text" | "csv-table" | "docx" | "server-preview" | "icon-only";
 
 function ext(filename: string) {
   return filename.split(".").pop()?.toLowerCase() ?? "";
@@ -15,13 +15,20 @@ function ext(filename: string) {
 
 function previewMode(filename: string): PreviewMode {
   const e = ext(filename);
-  if (e === "pdf" || e === "html" || e === "txt") return "iframe";
+  // Loaded from the inline view (?inline=1), DFX-72.
+  if (e === "pdf") return "pdf";
+  if (e === "html") return "html";
+  if (e === "txt") return "text";
   if (e === "csv") return "csv-table";
   // Rendered in the browser with docx-preview (DFX-70).
   if (e === "docx") return "docx";
   // Rendered to HTML by the backend (DFX-68).
   if (e === "xlsx" || e === "pptx" || e === "zip") return "server-preview";
   return "icon-only";
+}
+
+function inlineUrl(url: string) {
+  return `${url}${url.includes("?") ? "&" : "?"}inline=1`;
 }
 
 function FileIcon({ filename }: { filename: string }) {
@@ -183,13 +190,20 @@ export function FileViewerDrawer({ url, filename, onClose }: Props) {
         </div>
 
         <div className="fv-body">
-          {mode === "iframe" && (
-            <iframe
-              className="fv-iframe"
-              src={url}
-              title={filename}
-              sandbox="allow-same-origin allow-scripts"
-            />
+          {mode === "pdf" && (
+            // Not sandboxed: Chrome refuses to show PDFs in sandboxed frames.
+            // Its PDF viewer runs isolated from the page anyway.
+            <iframe className="fv-iframe" src={inlineUrl(url)} title={filename} />
+          )}
+          {mode === "html" && (
+            // Generated HTML may run its own scripts, but never with the app's
+            // origin (no allow-same-origin); the server adds a CSP sandbox
+            // with connect-src 'none' (DFX-12 plan).
+            <iframe className="fv-iframe" src={inlineUrl(url)} title={filename}
+                    sandbox="allow-scripts" referrerPolicy="no-referrer" />
+          )}
+          {mode === "text" && (
+            <iframe className="fv-iframe" src={inlineUrl(url)} title={filename} sandbox="" />
           )}
           {mode === "csv-table" && <CsvTable url={url} />}
           {mode === "docx" && <DocxPreview key={url} url={url} filename={filename} />}
