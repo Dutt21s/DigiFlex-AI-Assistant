@@ -88,23 +88,19 @@ function DocxPreview({ url, filename }: { url: string; filename: string }) {
 
   useEffect(() => {
     let cancelled = false;
+    let observer: ResizeObserver | null = null;
     setState("loading");
     (async () => {
       try {
         const [{ renderAsync }, res] = await Promise.all([import("docx-preview"), fetch(url)]);
         if (!res.ok) throw new Error(`HTTP ${res.status}`);
         const blob = await res.blob();
-        const doc = frameRef.current?.contentDocument;
-        if (cancelled || !doc) return;
+        const frame = frameRef.current;
+        const doc = frame?.contentDocument;
+        if (cancelled || !frame || !doc) return;
         doc.open();
         doc.write('<!DOCTYPE html><html><head><meta charset="utf-8"></head><body></body></html>');
         doc.close();
-        const style = doc.createElement("style");
-        style.textContent =
-          "html,body{margin:0;background:#f3f3f1}" +
-          ".docx-wrapper{background:#f3f3f1!important;padding:20px 12px!important}" +
-          ".docx-wrapper>section.docx{box-shadow:0 1px 6px rgba(0,0,0,.12);margin-bottom:20px!important}";
-        doc.head.appendChild(style);
         await renderAsync(blob, doc.body, doc.head, {
           inWrapper: true,
           ignoreLastRenderedPageBreak: true,
@@ -113,12 +109,41 @@ function DocxPreview({ url, filename }: { url: string; filename: string }) {
           renderComments: false,
           renderChanges: false,
         });
-        if (!cancelled) setState("ready");
+        if (cancelled) return;
+
+        // docx-preview empties the style container while rendering, so our
+        // overrides go in afterwards. Its wrapper is a grey flex column that
+        // centres the pages, which clips their left edge when the drawer is
+        // narrower than the page; make it a plain block instead.
+        const style = doc.createElement("style");
+        style.textContent =
+          "html,body{margin:0;background:#f3f3f1}" +
+          ".docx-wrapper{background:#f3f3f1!important;padding:16px 0 4px!important;display:block!important}" +
+          ".docx-wrapper>section.docx{margin:0 auto 16px!important;box-shadow:0 1px 6px rgba(0,0,0,.12)!important}";
+        doc.head.appendChild(style);
+
+        // Scale pages down to the drawer width (Word-style "fit to width").
+        // `zoom` (unlike transform) also shrinks the scroll height.
+        const wrapper = doc.querySelector<HTMLElement>(".docx-wrapper");
+        const pages = Array.from(doc.querySelectorAll<HTMLElement>(".docx-wrapper > section.docx"));
+        const pageWidth = Math.max(0, ...pages.map((el) => el.offsetWidth));
+        const fit = () => {
+          if (!wrapper || !pageWidth) return;
+          const available = frame.clientWidth - 24;
+          wrapper.style.zoom = String(Math.min(1, available / pageWidth));
+        };
+        fit();
+        observer = new ResizeObserver(fit);
+        observer.observe(frame);
+        setState("ready");
       } catch {
         if (!cancelled) setState("failed");
       }
     })();
-    return () => { cancelled = true; };
+    return () => {
+      cancelled = true;
+      observer?.disconnect();
+    };
   }, [url]);
 
   if (state === "failed") return <ServerPreview url={url} filename={filename} />;
@@ -130,7 +155,7 @@ function DocxPreview({ url, filename }: { url: string; filename: string }) {
         className="fv-iframe"
         title={`Preview of ${filename}`}
         sandbox="allow-same-origin"
-        style={state === "loading" ? { visibility: "hidden", height: 0 } : undefined}
+        style={state === "loading" ? { visibility: "hidden", position: "absolute" } : undefined}
       />
     </>
   );
