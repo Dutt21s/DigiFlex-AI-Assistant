@@ -34,3 +34,4 @@ frontend/tsconfig.tsbuildinfo
 # Playwright
 frontend/test-results/
 frontend/playwright-report/
+extracted_md/

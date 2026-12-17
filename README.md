@@ -112,6 +112,16 @@ types with enough distinct names to be worth checking.
 
 ---
 
+**File processing (DFX-106).** Every upload is converted to Markdown once,
+when it's uploaded (`extract_backend.py`), and saved as
+`extracted_md/<stored name>.md`; search indexing, attached-file answers and
+the knowledge graph all read that copy. PDFs keep a section per page, and
+pages without a text layer (scans) are read with OCR. Word headings, lists
+and tables, slides (with tables and speaker notes), spreadsheet sheets and
+CSV/TSV come through as Markdown headings and tables; images are OCR'd.
+OCR needs the `tesseract` binary (`brew install tesseract`). Audio and video
+aren't supported.
+
 **Attached files (DFX-99).** A message's attachments travel as
 `attachments: [{file_id, filename}]` and are stored on the HumanMessage.
 Small files are inlined into the model input (up to

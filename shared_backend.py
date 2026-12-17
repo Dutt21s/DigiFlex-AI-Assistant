@@ -1,19 +1,15 @@
 from langchain_core.tools import tool
 from langchain_core.runnables import RunnableConfig
-from functools import lru_cache
 import attachments
+import extract_backend
 from langchain_core.documents import Document
 from langchain_openai import ChatOpenAI
 from ddgs import DDGS
-from langchain_community.document_loaders import PyPDFLoader, Docx2txtLoader
 from langchain_community.vectorstores import FAISS
 from langchain_huggingface import HuggingFaceEmbeddings
-from langchain_text_splitters import RecursiveCharacterTextSplitter
+from langchain_text_splitters import Language, RecursiveCharacterTextSplitter
 from dotenv import load_dotenv
 from pathlib import Path
-from pptx import Presentation
-from PIL import Image
-import pytesseract
 import pandas as pd
 import shutil
 import os
@@ -50,9 +46,11 @@ os.makedirs(UPLOAD_DIR, exist_ok=True)
 
 embeddings = HuggingFaceEmbeddings(model_name="sentence-transformers/all-MiniLM-L6-v2")
 
+# Markdown-aware: splits at headings (pages, slides, sheets, sections) first.
 text_splitter = RecursiveCharacterTextSplitter.from_tiktoken_encoder(
     chunk_size=1000,
     chunk_overlap=200,
+    separators=RecursiveCharacterTextSplitter.get_separators_for_language(Language.MARKDOWN),
 )
 
 vectorstore = None
@@ -65,75 +63,21 @@ if os.path.exists(FAISS_INDEX_DIR):
         vectorstore = None
 
 
-def _load_pdf(path: str) -> list[Document]:
-    return PyPDFLoader(path).load()
-
-
-def _load_docx(path: str) -> list[Document]:
-    return Docx2txtLoader(path).load()
-
-
-def _load_txt(path: str) -> list[Document]:
-    with open(path, "r", encoding="utf-8", errors="ignore") as f:
-        return [Document(page_content=f.read(), metadata={"source": os.path.basename(path)})]
-
-
-def _load_excel(path: str) -> list[Document]:
-    docs = []
-    sheets = pd.read_excel(path, sheet_name=None)
-    for sheet_name, df in sheets.items():
-        docs.append(Document(
-            page_content=df.to_string(index=False),
-            metadata={"source": os.path.basename(path), "sheet": sheet_name},
-        ))
-    return docs
-
-
-def _load_csv(path: str) -> list[Document]:
-    df = pd.read_csv(path)
-    return [Document(page_content=df.to_string(index=False), metadata={"source": os.path.basename(path)})]
-
-
-def _load_pptx(path: str) -> list[Document]:
-    prs = Presentation(path)
-    docs = []
-    for i, slide in enumerate(prs.slides, start=1):
-        text_runs = []
-        for shape in slide.shapes:
-            if shape.has_text_frame:
-                for para in shape.text_frame.paragraphs:
-                    for run in para.runs:
-                        text_runs.append(run.text)
-        slide_text = "\n".join(text_runs).strip()
-        if slide_text:
-            docs.append(Document(page_content=slide_text, metadata={"source": os.path.basename(path), "slide": i}))
-    return docs
-
-
-def _load_image(path: str) -> list[Document]:
-    text = pytesseract.image_to_string(Image.open(path))
+def _load_markdown(path: str) -> list[Document]:
+    """A stored file as one Markdown Document (see extract_backend)."""
+    text = extract_backend.markdown_for(path)
     return [Document(page_content=text, metadata={"source": os.path.basename(path)})] if text.strip() else []
 
 
-LOADER_MAP = {
-    ".pdf": _load_pdf,
-    ".docx": _load_docx,
-    ".doc": _load_docx,
-    ".txt": _load_txt,
-    ".md": _load_txt,
-    ".xlsx": _load_excel,
-    ".xls": _load_excel,
-    ".csv": _load_csv,
-    ".pptx": _load_pptx,
-    ".png": _load_image,
-    ".jpg": _load_image,
-    ".jpeg": _load_image,
-}
+# Supported upload types (safe_paths allows exactly these) → loader. Every
+# type goes through the same Markdown conversion (DFX-106).
+LOADER_MAP = {ext: _load_markdown for ext in extract_backend.CONVERTERS}
 
 
 def ingest_file(file_path: str, source_name: str | None = None) -> int:
-    """Index a stored file for RAG. `source_name` is the name citations show
-    (files are stored under generated names since DFX-11)."""
+    """Convert a stored file to Markdown and index it for RAG. `source_name`
+    is the name citations show (files are stored under generated names
+    since DFX-11)."""
     global vectorstore
     ext = Path(file_path).suffix.lower()
     loader_fn = LOADER_MAP.get(ext)
@@ -160,29 +104,16 @@ def ingest_file(file_path: str, source_name: str | None = None) -> int:
     return len(chunks)
 
 
-@lru_cache(maxsize=32)
-def _extract_text(path: str, mtime: float) -> str:
-    loader_fn = LOADER_MAP.get(Path(path).suffix.lower())
-    if loader_fn is None:
-        return ""
-    docs = loader_fn(path)
-    parts = []
-    for d in docs:
-        label = d.metadata.get("sheet") or (f"Slide {d.metadata['slide']}" if "slide" in d.metadata else None)
-        parts.append(f"[{label}]\n{d.page_content}" if label and len(docs) > 1 else d.page_content)
-    return "\n\n".join(p for p in parts if p and p.strip())
-
-
 def load_attachment_text(filename: str) -> str | None:
-    """Extracted text of a Space document by its display name, or None if it
-    is no longer in Space. Cached per file version (OCR and PDF parsing
-    would otherwise run again on every turn)."""
+    """The Markdown of a Space document by its display name, or None if it
+    is no longer in Space. Read from the copy saved at upload, so OCR and
+    parsing don't run again on every turn."""
     from documents_backend import get_document_path  # documents_backend imports this module
 
     path = get_document_path(filename)
     if path is None:
         return None
-    return _extract_text(path, os.path.getmtime(path))
+    return extract_backend.markdown_for(path)
 
 
 def clear_documents():

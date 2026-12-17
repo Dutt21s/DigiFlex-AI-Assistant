@@ -50,7 +50,7 @@ GENERATED_DIR = file_gen_backend.GENERATED_DIR
 MB = 1024 * 1024
 
 
-def tree_checksums(root: str, skip=("uploaded_docs", "faiss_index")) -> dict:
+def tree_checksums(root: str, skip=("uploaded_docs", "faiss_index", "extracted_md")) -> dict:
     sums = {}
     for dirpath, dirnames, filenames in os.walk(root):
         dirnames[:] = [d for d in dirnames if os.path.relpath(os.path.join(dirpath, d), root) not in skip]

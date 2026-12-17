@@ -338,7 +338,7 @@ export function LandingPage({
                                 }
                               }}
                             />
-                            <p className="lp-attach-hint">PDF, DOCX, CSV, TXT, images…</p>
+                            <p className="lp-attach-hint">PDF (also scans), Word, Excel, PowerPoint, CSV, TXT, JSON, images</p>
                           </div>
                         )}
 

@@ -34,6 +34,7 @@ from documents_backend import (
     get_document_path,
     remove_document,
     list_documents,
+    reindex_unreadable,
     store_upload,
     upload_and_register,
 )
@@ -468,6 +469,9 @@ async def limit_upload_size(request: Request, call_next):
 
 # Log any registry row a pre-DFX-11 traversal upload may have left behind.
 audit_stored_paths()
+# Index files that gave no text before Markdown/OCR conversion (DFX-106),
+# in the background: OCR can take a few seconds per page.
+threading.Thread(target=reindex_unreadable, daemon=True, name="reindex-unreadable").start()
 
 
 @app.post("/api/documents")
@@ -485,7 +489,7 @@ def documents_upload(file: UploadFile = File(...)):
         name, num_chunks = upload_and_register(display_name, path)
     except Exception as e:
         raise HTTPException(400, f"Couldn't read '{display_name}': {e}")
-    return {"filename": name, "file_id": file_id_for(path), "rag_chunks": num_chunks}
+    return {"filename": name, "file_id": file_id_for(path), "rag_chunks": num_chunks, "readable": num_chunks > 0}
 
 
 @app.get("/api/documents/{filename}/download")
