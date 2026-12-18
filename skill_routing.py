@@ -17,8 +17,8 @@ Choosing a skill for a turn by what the user wants (DFX-41).
 One call, not two (intent, then a decision): each call is a ~1 s round
 trip, and two in a row missed the 1.5 s routing budget (measured
 2.1–2.9 s), with the same accuracy. A follow-up stays with the previous
-skill. Messages with attached files never auto-route (skills can't read
-them yet, DFX-105), only #slug.
+skill. Attached files are named to the model and in the search, and the
+chosen skill reads them like chat does (DFX-105).
 
 If the routing model fails (no key, timeout, bad output) the turn falls
 back to the pre-DFX-41 rule (closest embedding ≥ 0.45), so chat never
@@ -35,6 +35,7 @@ from typing import Optional
 from langchain_core.messages import AIMessage, BaseMessage, HumanMessage, SystemMessage
 from pydantic import BaseModel, Field
 
+import attachments
 import db
 import request_context
 import skills_backend
@@ -105,6 +106,9 @@ def _transcript(messages: list[BaseMessage]) -> str:
     for m in messages[-RECENT_TURNS:]:
         who = "User" if isinstance(m, HumanMessage) else "Assistant" if isinstance(m, AIMessage) else None
         text = _text(m.content).strip()
+        files = [f["filename"] for f in attachments.attachments_of(m)]
+        if files:  # the model routes on what was attached, e.g. a .csv (DFX-105)
+            text = f"{text} [attached: {', '.join(files)}]".strip()
         if who and text:
             lines.append(f"{who}: {text[:MAX_MESSAGE_CHARS]}")
     return "\n".join(lines)
@@ -112,8 +116,13 @@ def _transcript(messages: list[BaseMessage]) -> str:
 
 def search_query(messages: list[BaseMessage]) -> str:
     """The latest user message, plus the one before it for context
-    ("do the same for Germany")."""
-    humans = [_text(m.content).strip() for m in messages if isinstance(m, HumanMessage)]
+    ("do the same for Germany"), with the names of attached files (a .csv
+    or "transcript.txt" says a lot about the task)."""
+    humans = []
+    for m in messages:
+        if isinstance(m, HumanMessage):
+            files = " ".join(f["filename"].replace("_", " ").replace(".", " ") for f in attachments.attachments_of(m))
+            humans.append(f"{_text(m.content).strip()} {files}".strip())
     return "\n".join(h[:MAX_MESSAGE_CHARS] for h in humans[-2:] if h)
 
 
@@ -141,27 +150,28 @@ def _summary(candidates: list[dict]) -> list[dict]:
 # ---- the router ----
 
 def route(messages: list[BaseMessage], previous_skill_id: Optional[str] = None,
-          has_attachments: bool = False, thread_id: str = "") -> Route:
+          thread_id: str = "") -> Route:
     """The skill (or none) for the latest human message in `messages`."""
     started = time.perf_counter()
     latest = next((m for m in reversed(messages) if isinstance(m, HumanMessage)), None)
     text = _text(latest.content).strip() if latest else ""
-    result = _route(messages, text, previous_skill_id, has_attachments)
+    if latest is not None and not text and attachments.attachments_of(latest):
+        # Files sent without a message: route on their names.
+        text = "(attached: " + ", ".join(f["filename"] for f in attachments.attachments_of(latest)) + ")"
+    result = _route(messages, text, previous_skill_id)
     result.latency_ms = int((time.perf_counter() - started) * 1000)
     if text:
         _log(thread_id, text, result)
     return result
 
 
-def _route(messages, text, previous_skill_id, has_attachments) -> Route:
+def _route(messages, text, previous_skill_id) -> Route:
     if not text:
         return Route(None, "none", None, reason="empty message")
 
     slug = skills_backend.explicit_skill(text)
     if slug:
         return Route(slug, "explicit", 1.0, reason=f"#{slug} in the message")
-    if has_attachments:
-        return Route(None, "none", None, reason="attached files go to chat (skills can't read them yet)")
     docs = skills_backend._visible_docs()
     if not docs:
         return Route(None, "none", None, reason="no published skills")
@@ -203,13 +213,15 @@ def _fallback(text: str, why: str) -> Route:
 
 
 def follow_up_history(messages: list[BaseMessage]) -> list[BaseMessage]:
-    """The recent turns a follow-up skill run sees (not the latest message)."""
+    """The recent turns a follow-up skill run sees (not the latest message).
+    A user message keeps its attachments, so the skill sees those files too."""
     earlier = messages[:-1] if messages and isinstance(messages[-1], HumanMessage) else messages
     out = []
     for m in earlier[-FOLLOW_UP_HISTORY:]:
         text = _text(m.content).strip()
-        if isinstance(m, HumanMessage) and text:
-            out.append(HumanMessage(content=text))
+        files = attachments.attachments_of(m)
+        if isinstance(m, HumanMessage) and (text or files):
+            out.append(HumanMessage(content=text, additional_kwargs={"attachments": files} if files else {}))
         elif isinstance(m, AIMessage) and text and not getattr(m, "tool_calls", None):
             out.append(AIMessage(content=text))
     return out

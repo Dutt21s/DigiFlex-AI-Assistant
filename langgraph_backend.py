@@ -114,7 +114,8 @@ class ChatState(TypedDict):
 # Entry point for every turn: skill_routing.route works out what the user
 # wants, searches the skill library (keyword + semantic, top 5) and lets the
 # model pick one skill or none (DFX-41). #slug always wins; follow-ups stay
-# with the previous skill. No skill routes to the unchanged chat_node.
+# with the previous skill; attached files reach the skill too (DFX-105). No
+# skill routes to the unchanged chat_node.
 
 _NO_SKILL = {"active_skill_id": None, "active_skill_confidence": None, "active_skill_trigger": None}
 
@@ -122,14 +123,13 @@ _NO_SKILL = {"active_skill_id": None, "active_skill_confidence": None, "active_s
 def skill_router_node(state: ChatState, config=None):
     messages = state["messages"]
     last_human = next((m for m in reversed(messages) if isinstance(m, HumanMessage)), None)
-    if last_human is None or not last_human.content:
+    if last_human is None or not (last_human.content or attachments.attachments_of(last_human)):
         return {**_NO_SKILL, "last_skill_id": None}
     thread_id = (config or {}).get("configurable", {}).get("thread_id", "")
     try:
         route = skill_routing.route(
             messages,
             previous_skill_id=state.get("last_skill_id"),
-            has_attachments=bool(attachments.attachments_of(last_human)),
             thread_id=thread_id,
         )
     except Exception:  # routing must never break a reply: chat answers instead
@@ -151,7 +151,12 @@ def skill_execution_node(state: ChatState, config):
     thread_id = config.get("configurable", {}).get("thread_id", "")
 
     history = skill_routing.follow_up_history(state["messages"]) if state.get("active_skill_trigger") == "follow_up" else None
-    result = skills_backend.execute_skill(skill_id, last_human.content if last_human else "", thread_id, history=history)
+    # Skills read attached files like chat does (DFX-105).
+    result = skills_backend.execute_skill(
+        skill_id, last_human.content if last_human else "", thread_id, history=history,
+        attached_files=attachments.thread_attachments(state["messages"]),
+        message_attachments=attachments.attachments_of(last_human) if last_human else [],
+    )
 
     ai_msg = AIMessage(
         content=result["content"],

@@ -35,7 +35,8 @@ import yaml
 from pydantic import BaseModel, Field, ValidationError
 from langchain_core.messages import AIMessage, HumanMessage, SystemMessage, ToolMessage
 
-from shared_backend import llm, embeddings, search_tool, retrieve_documents, analyze_data
+from shared_backend import llm, embeddings, search_tool, retrieve_documents, analyze_data, load_attachment_text
+import attachments
 import tool_policy_backend
 import db
 import request_context
@@ -691,10 +692,18 @@ def match_skill(user_text: str) -> Optional[tuple[str, float, str]]:
 # ========== Execution engine ==========
 
 def execute_skill(skill_id: str, user_input: str, thread_id: str = "",
-                  history: Optional[list] = None) -> dict:
+                  history: Optional[list] = None, attached_files: Optional[list[dict]] = None,
+                  message_attachments: Optional[list[dict]] = None) -> dict:
     """Runs a skill in isolation: loads its current PUBLISHED version
     (never a draft edit made after routing happened), binds only its
     permitted tools, runs a bounded tool loop, and logs the execution.
+
+    Attached files (DFX-105) reach a skill the way they reach chat:
+    `message_attachments` (the latest message's files) are inlined into the
+    user's message when small, or named for retrieval when large;
+    `attached_files` (every file attached in the thread) are named in the
+    system prompt and are what retrieve_documents searches. A skill that
+    wasn't granted retrieve_documents gets it for the attached files only.
     Returns {content, skill_name, success, error}."""
     started_at = datetime.now(timezone.utc).isoformat()
     row = _get_skill_row(skill_id)
@@ -714,8 +723,11 @@ def execute_skill(skill_id: str, user_input: str, thread_id: str = "",
 
     try:
         meta, body = split_frontmatter(version_row[0])
-        tool_names = meta.get("tools", [])
+        tool_names = list(meta.get("tools", []))
         knowledge_sources = meta.get("knowledge_sources", [])
+        attached_files = attached_files or []
+        if attached_files and "retrieve_documents" not in tool_names:
+            tool_names.append("retrieve_documents")  # limited to the attached files below
         # Tools the user set to `never` (Tools & permissions) are withheld
         # from skills too, even if the skill was granted them.
         bound_tools = tool_policy_backend.allowed_tools(
@@ -723,15 +735,24 @@ def execute_skill(skill_id: str, user_input: str, thread_id: str = "",
         )
         tool_map = {t.name: t for t in bound_tools}
 
-        system_text = body
+        system_text = attachments.system_prompt_section(attached_files) + body
         if knowledge_sources:
             system_text += (
                 "\n\nYou have access to these specific uploaded files via "
                 f"retrieve_documents: {', '.join(knowledge_sources)}."
             )
+        # With attachments, retrieve_documents searches only them (plus the
+        # skill's own knowledge files), never the rest of Space, as in chat.
+        scope = [f["filename"] for f in attached_files] + [k for k in knowledge_sources if k not in
+                                                          {f["filename"] for f in attached_files}]
+        tool_config = {"configurable": {attachments.SCOPE_KEY: scope}} if attached_files else None
 
-        # A follow-up ("make it shorter") gets the recent turns it refers to (DFX-41).
-        messages = [SystemMessage(content=system_text), *(history or []), HumanMessage(content=user_input)]
+        # A follow-up ("make it shorter") gets the recent turns it refers to (DFX-41);
+        # files attached to any of these messages are expanded like chat's (DFX-105).
+        latest = HumanMessage(content=user_input,
+                              additional_kwargs={"attachments": message_attachments} if message_attachments else {})
+        messages = [SystemMessage(content=system_text),
+                    *attachments.expand_messages([*(history or []), latest], load_attachment_text)]
 
         if bound_tools:
             llm_with_tools = llm.bind_tools(bound_tools)
@@ -746,7 +767,7 @@ def execute_skill(skill_id: str, user_input: str, thread_id: str = "",
                         result_text = f"Unauthorized tool requested: {tool_call['name']}"
                     else:
                         try:
-                            result_text = str(tool_fn.invoke(tool_call["args"]))
+                            result_text = str(tool_fn.invoke(tool_call["args"], tool_config))
                         except Exception as e:
                             result_text = f"Tool error: {e}"
                     messages.append(ToolMessage(content=result_text, tool_call_id=tool_call["id"]))
