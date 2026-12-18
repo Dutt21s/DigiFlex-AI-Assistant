@@ -1314,8 +1314,17 @@ textarea { width: 100%; resize: vertical; }
   .lp-tool-cards { grid-template-columns: repeat(2, 1fr); }
 }
 
+.lp-menu-toggle { display: none; }
+/* Portal wrapper for Home's drawer (DFX-108): gives it the chat shell's
+   theme without taking any space itself. */
+.app-shell.home-drawer-host { height: 0; }
+
 @media (max-width: 720px) {
   .lp-sidebar { display: none; }
+  .lp-menu-toggle { display: inline-flex; align-items: center; justify-content: center; min-width: 44px; min-height: 44px; margin-left: -10px; flex-shrink: 0; }
+  .lp-toolbar { gap: 8px; }
+  .lp-breadcrumb { flex: 1; min-width: 0; white-space: nowrap; }
+  .lp-breadcrumb .lp-breadcrumb-muted, .lp-breadcrumb .lp-muted-icon { display: none; }
   .lp-scroll { padding: 20px 16px 32px; }
   .lp-toolbar { padding: 0 16px; }
   .lp-banner { flex-direction: column; }

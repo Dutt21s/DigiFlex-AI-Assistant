@@ -6,6 +6,7 @@ import {
   Globe,
   HelpCircle,
   FilePlus,
+  Menu,
   MessageSquare,
   Plus,
   Search,
@@ -64,6 +65,8 @@ interface LandingPageProps {
   onOpenSearch: () => void;
   onOpenSkillLibrary: () => void;
   onOpenTools: () => void;
+  /** Below 720 px the sidebar is hidden; this opens it as a drawer (DFX-108). */
+  onOpenMenu: () => void;
 }
 
 const TOOL_CARDS = [
@@ -107,6 +110,7 @@ export function LandingPage({
   onOpenSearch,
   onOpenSkillLibrary,
   onOpenTools,
+  onOpenMenu,
 }: LandingPageProps) {
   const drop = useFileDrop(onAddFiles);
   const textareaRef = useRef<HTMLTextAreaElement>(null);
@@ -219,6 +223,9 @@ export function LandingPage({
       <main className="lp-main">
         {/* Toolbar */}
         <div className="lp-toolbar">
+          <button className="icon-button lp-menu-toggle" aria-label="Open menu" onClick={onOpenMenu}>
+            <Menu size={20} />
+          </button>
           <div className="lp-breadcrumb">
             <span className="lp-breadcrumb-muted">Workspace</span>
             <ChevronRight size={12} className="lp-muted-icon" />
