@@ -97,7 +97,15 @@ def _install_stubs():
     sb = types.ModuleType("skills_backend")
     sb.match_skill = lambda text: None
     sb.execute_skill = lambda *a, **k: {"content": "", "skill_name": ""}
+    # What skill_routing (DFX-41) reads: no published skills, so every turn
+    # goes to chat without calling a routing model.
+    sb.explicit_skill = lambda text: None
+    sb._visible_docs = lambda: []
+    sb.is_runnable = lambda skill_id: False
+    sb.hybrid_search = lambda query, limit=5: []
     sys.modules["skills_backend"] = sb
+    # Re-import the router against these stubs, whichever test file ran first.
+    sys.modules.pop("skill_routing", None)
 
 
 _TMP = tempfile.mkdtemp(prefix="tool-approval-test-")

@@ -51,6 +51,7 @@ from kg_backend import (
     list_kg_filenames,
 )
 import skills_backend
+import skill_routing
 import extract_backend
 import threads_backend
 import request_context
@@ -152,6 +153,7 @@ def _stream_graph_events(graph_input, thread_id: str):
     accumulated = ""
     got_text = False
     skill_event_sent = False
+    skill_streamed = False  # the skill's own model call already streamed its text
 
     try:
         for chunk, metadata in chatbot.stream(graph_input, config=config, stream_mode="messages"):
@@ -173,17 +175,25 @@ def _stream_graph_events(graph_input, thread_id: str):
             # langgraph_backend.skill_execution_node) — surface it once as
             # its own event before the token text, so the frontend can show
             # a "Using: <Skill Name>" indicator.
-            if node == "skill_execution" and not skill_event_sent:
+            if node == "skill_execution":
                 meta = getattr(chunk, "additional_kwargs", None) or {}
                 if meta.get("skill_id"):
-                    yield _sse(
-                        "skill_selected",
-                        skill_id=meta.get("skill_id"),
-                        skill_name=meta.get("skill_name"),
-                        confidence=meta.get("confidence"),
-                        trigger=meta.get("trigger"),
-                    )
-                    skill_event_sent = True
+                    # The node's finished message (it carries the skill's id).
+                    if not skill_event_sent:
+                        yield _sse(
+                            "skill_selected",
+                            skill_id=meta.get("skill_id"),
+                            skill_name=meta.get("skill_name"),
+                            confidence=meta.get("confidence"),
+                            trigger=meta.get("trigger"),
+                        )
+                        skill_event_sent = True
+                    # Its text already arrived token by token from the skill's
+                    # own model call; sending it again doubled the answer (DFX-113).
+                    if skill_streamed:
+                        continue
+                elif chunk.content:
+                    skill_streamed = True
 
             if node not in ("chat_node", "skill_execution"):
                 continue
@@ -786,10 +796,17 @@ def kg_build(filename: str):
 
 # ========== Agent Skills ==========
 #
-# Skills are auto-routed by
-# skills_backend.match_skill() inside the LangGraph graph itself
-# (skill_router_node in langgraph_backend.py), not from here — this section
-# is purely the Skill Library / Builder / Testing Playground CRUD surface.
+# Skills are routed inside the LangGraph graph (skill_router_node, which
+# calls skill_routing.route: intent → hybrid search → decision, DFX-41), not
+# from here. This section is the Skill Library / Builder / Testing
+# Playground surface, plus the routing log.
+
+@app.get("/api/skills/routing-log")
+def skills_routing_log(limit: int = Query(50, ge=1, le=500)):
+    """The current user's latest skill routing decisions: intent, top
+    candidates with keyword/semantic/fused scores, choice and reason."""
+    return skill_routing.recent_decisions(limit)
+
 
 @app.get("/api/skills")
 def skills_list(category: Optional[str] = None, status: Optional[str] = None, source: Optional[str] = None):

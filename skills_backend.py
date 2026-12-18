@@ -28,7 +28,7 @@ import sqlite3
 import uuid
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import List, Literal, Optional
+from typing import List, Literal, NamedTuple, Optional
 
 import numpy as np
 import yaml
@@ -500,12 +500,41 @@ def _log_execution(skill_id: str, skill_version: int, thread_id: str, confidence
     conn.close()
 
 
-# ========== Semantic routing ==========
+# ========== Skill search: keyword + semantic (DFX-41) ==========
+#
+# Two indexes of every published skill, built from its PUBLISHED version
+# (what actually runs), not the live draft:
+#   * _skills_index: one embedding per skill, kept in memory;
+#   * skill_search:  an FTS5 table (BM25) in the database.
+# Both are rebuilt whenever a skill is published, disabled, enabled, rolled
+# back or deleted, and at start-up. hybrid_search() merges the two rankings
+# with reciprocal rank fusion; skill_routing.py decides from its top 5.
 
-# (skill_id, skill_name, normalized vector, owner) for every user's published
-# skills; owner is None for platform skills. match_skill keeps the ones the
-# current user can see (DFX-15).
-_skills_index: list[tuple[str, str, np.ndarray, Optional[tuple[str, str]]]] = []
+RRF_K = 60  # reciprocal rank fusion constant (the usual value)
+# bm25() column weights: skill_id (unindexed), name, description, prompts, body
+BM25_WEIGHTS = (0.0, 4.0, 2.5, 1.5, 1.0)
+_STOPWORDS = frozenset("""
+a an and are as at be but by can could do does for from had has have how i if in into is it its
+me my of on or our please so that the their them then there these this to us was we what when
+where which who why will with would you your about some any all just also more need want like
+make get give tell show help let lets i'm i'd it's
+""".split())
+_WORD = re.compile(r"\w+", re.UNICODE)
+
+
+class SkillDoc(NamedTuple):
+    skill_id: str
+    name: str
+    description: str
+    prompts: str
+    body: str
+    input_requirements: str
+    owner: Optional[tuple[str, str]]  # None for platform skills
+    vector: np.ndarray
+
+
+# The published skills of every user; search keeps the current user's.
+_skills_index: list[SkillDoc] = []
 
 
 def _embed_text(text: str) -> np.ndarray:
@@ -514,63 +543,155 @@ def _embed_text(text: str) -> np.ndarray:
     return vec / norm if norm > 0 else vec
 
 
-def rebuild_skills_index():
-    global _skills_index
+def _published_docs() -> list[tuple]:
+    """(id, source, workspace, user, published content) of every published skill."""
     conn = _get_conn()
-    published = conn.execute(
-        "SELECT id, source, workspace_id, user_id FROM skills WHERE status = 'published'"
+    rows = conn.execute(
+        "SELECT s.id, s.source, s.workspace_id, s.user_id, v.content FROM skills s "
+        "JOIN skill_versions v ON v.skill_id = s.id AND v.version_number = s.current_version "
+        "WHERE s.status = 'published'"
     ).fetchall()
     conn.close()
-    index = []
-    for skill_id, source, workspace_id, user_id in published:
+    return rows
+
+
+def rebuild_skills_index():
+    """Rebuild both search indexes from the published skills."""
+    global _skills_index
+    docs: list[SkillDoc] = []
+    for skill_id, source, workspace_id, user_id, content in _published_docs():
+        try:
+            meta, body = split_frontmatter(content)
+        except Exception:
+            meta, body = {}, content or ""
+        name = str(meta.get("name") or skill_id)
+        description = str(meta.get("description") or "")
+        prompts = " | ".join(str(p) for p in (meta.get("example_prompts") or []))
+        requirements = str(meta.get("input_requirements") or "")
+        # The model reads at most ~256 tokens: lead with what the skill is for.
+        semantic_text = ". ".join(p for p in (name, description, prompts, requirements, body[:600]) if p)
         owner = None if source == "platform" else (workspace_id, user_id)
-        with request_context.use(request_context.RequestContext(user_id=user_id, workspace_id=workspace_id)):
-            detail = get_skill(skill_id)
-        if detail is None:
+        docs.append(SkillDoc(skill_id, name, description, prompts, body, requirements, owner,
+                             _embed_text(semantic_text)))
+    conn = _get_conn()
+    conn.execute("DELETE FROM skill_search")
+    conn.executemany(
+        "INSERT INTO skill_search (skill_id, name, description, prompts, body) VALUES (?, ?, ?, ?, ?)",
+        [(d.skill_id, d.name, d.description, d.prompts, d.body) for d in docs],
+    )
+    conn.commit()
+    conn.close()
+    _skills_index = docs
+
+
+def _visible_docs() -> list[SkillDoc]:
+    me = _owner()
+    return [d for d in _skills_index if d.owner is None or d.owner == me]
+
+
+def _keyword_query(text: str) -> Optional[str]:
+    """An FTS5 query: any of the meaningful words, each also as a prefix."""
+    words = []
+    for w in _WORD.findall(text.lower()):
+        if w in _STOPWORDS or len(w) < 3 or w in words:
             continue
-        text_parts = [detail["name"], detail["description"]] + detail.get("example_prompts", [])
-        text = ". ".join(p for p in text_parts if p)
-        if not text.strip():
-            continue
-        index.append((skill_id, detail["name"], _embed_text(text), owner))
-    _skills_index = index
+        words.append(w)
+    if not words:
+        return None
+    return " OR ".join(f'"{w}"*' for w in words[:24])
+
+
+def keyword_ranking(text: str) -> list[tuple[str, float]]:
+    """Visible published skills matching words of `text`, best first, with
+    a positive BM25 score (higher is better)."""
+    query = _keyword_query(text)
+    if not query:
+        return []
+    conn = _get_conn()
+    rows = conn.execute(
+        f"SELECT f.skill_id, -bm25(skill_search, {', '.join(map(str, BM25_WEIGHTS))}) AS score "
+        "FROM skill_search f JOIN skills s ON s.id = f.skill_id "
+        "WHERE skill_search MATCH ? AND s.status = 'published' "
+        "AND (s.source = 'platform' OR (s.workspace_id = ? AND s.user_id = ?)) "
+        "ORDER BY score DESC",
+        (query, *_owner()),
+    ).fetchall()
+    conn.close()
+    return [(r[0], float(r[1])) for r in rows]
+
+
+def semantic_ranking(text: str) -> list[tuple[str, float]]:
+    """Every visible published skill by cosine similarity to `text`."""
+    docs = _visible_docs()
+    if not docs or not text.strip():
+        return []
+    q = _embed_text(text)
+    scored = [(d.skill_id, float(np.dot(q, d.vector))) for d in docs]
+    return sorted(scored, key=lambda x: x[1], reverse=True)
+
+
+def hybrid_search(query_text: str, limit: int = 5) -> list[dict]:
+    """The top `limit` skills for `query_text` by reciprocal rank fusion of
+    the keyword and semantic rankings. Each candidate carries both scores
+    and ranks, so routing decisions can be explained and logged."""
+    docs = {d.skill_id: d for d in _visible_docs()}
+    keyword = keyword_ranking(query_text)
+    semantic = semantic_ranking(query_text)
+    fused: dict[str, dict] = {}
+    for kind, ranking in (("keyword", keyword), ("semantic", semantic)):
+        for rank, (skill_id, score) in enumerate(ranking, start=1):
+            if skill_id not in docs:
+                continue
+            c = fused.setdefault(skill_id, {"skill_id": skill_id, "keyword_score": None, "keyword_rank": None,
+                                            "semantic_score": None, "semantic_rank": None, "fused": 0.0})
+            c[f"{kind}_score"] = round(score, 4)
+            c[f"{kind}_rank"] = rank
+            c["fused"] += 1.0 / (RRF_K + rank)
+    out = sorted(fused.values(), key=lambda c: c["fused"], reverse=True)[:limit]
+    for c in out:
+        d = docs[c["skill_id"]]
+        c["fused"] = round(c["fused"], 5)
+        c.update(name=d.name, description=d.description, input_requirements=d.input_requirements,
+                 example_prompts=d.prompts)
+    return out
+
+
+def explicit_skill(user_text: str) -> Optional[str]:
+    """The skill named with #slug in the message, if the user can run it."""
+    for slug in EXPLICIT_TAG_RE.findall((user_text or "").lower()):
+        row = _get_skill_row(slug)
+        if row and row["status"] == "published":
+            return slug
+    return None
+
+
+def is_runnable(skill_id: Optional[str]) -> bool:
+    """True when the current user can run this skill now (visible, published)."""
+    if not skill_id:
+        return False
+    row = _get_skill_row(skill_id)
+    return bool(row and row["status"] == "published")
 
 
 def match_skill(user_text: str) -> Optional[tuple[str, float, str]]:
-    """Returns (skill_id, confidence, trigger) or None. Checks an explicit
-    #skill-slug mention first (confidence 1.0), then falls back to semantic
-    similarity against published skills' descriptions/example prompts."""
+    """The pre-DFX-41 router, kept as the fallback when the routing model
+    can't be reached: #slug, else the closest skill by embedding if its
+    similarity is at least SKILL_MATCH_THRESHOLD."""
     if not user_text or not user_text.strip():
         return None
-
-    explicit = EXPLICIT_TAG_RE.search(user_text.lower())
-    if explicit:
-        slug = explicit.group(1)
-        row = _get_skill_row(slug)
-        if row and row["status"] == "published":
-            return (slug, 1.0, "explicit")
-
-    if not _skills_index:
-        return None
-
-    query_vec = _embed_text(user_text)
-    best_id, best_name, best_score = None, None, -1.0
-    me = _owner()
-    for skill_id, skill_name, vec, owner in _skills_index:
-        if owner is not None and owner != me:
-            continue
-        score = float(np.dot(query_vec, vec))
-        if score > best_score:
-            best_id, best_name, best_score = skill_id, skill_name, score
-
-    if best_id is not None and best_score >= SKILL_MATCH_THRESHOLD:
-        return (best_id, best_score, "semantic")
+    slug = explicit_skill(user_text)
+    if slug:
+        return (slug, 1.0, "explicit")
+    ranking = semantic_ranking(user_text)
+    if ranking and ranking[0][1] >= SKILL_MATCH_THRESHOLD:
+        return (ranking[0][0], ranking[0][1], "semantic")
     return None
 
 
 # ========== Execution engine ==========
 
-def execute_skill(skill_id: str, user_input: str, thread_id: str = "") -> dict:
+def execute_skill(skill_id: str, user_input: str, thread_id: str = "",
+                  history: Optional[list] = None) -> dict:
     """Runs a skill in isolation: loads its current PUBLISHED version
     (never a draft edit made after routing happened), binds only its
     permitted tools, runs a bounded tool loop, and logs the execution.
@@ -609,7 +730,8 @@ def execute_skill(skill_id: str, user_input: str, thread_id: str = "") -> dict:
                 f"retrieve_documents: {', '.join(knowledge_sources)}."
             )
 
-        messages = [SystemMessage(content=system_text), HumanMessage(content=user_input)]
+        # A follow-up ("make it shorter") gets the recent turns it refers to (DFX-41).
+        messages = [SystemMessage(content=system_text), *(history or []), HumanMessage(content=user_input)]
 
         if bound_tools:
             llm_with_tools = llm.bind_tools(bound_tools)

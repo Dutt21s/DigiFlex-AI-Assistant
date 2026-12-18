@@ -32,6 +32,21 @@ llm = ChatOpenAI(
     reasoning_effort="none",
 )
 
+# Skill routing (DFX-41): one short structured call per turn (intent and the
+# choice among the top 5 skills). A small, fast model: on the labelled cases
+# gpt-4.1-mini routed 26/26 in ~1.0 s per call (gpt-6-luna ~1.3 s).
+# DFX_ROUTER_MODEL overrides it.
+ROUTER_MODEL = os.getenv("DFX_ROUTER_MODEL", "gpt-4.1-mini")
+router_llm = ChatOpenAI(
+    model=ROUTER_MODEL,
+    max_tokens=300,
+    temperature=0,
+    timeout=8,
+    max_retries=1,
+    # Only reasoning models take reasoning_effort (gpt-4.1-mini rejects it).
+    **({"reasoning_effort": "none"} if ROUTER_MODEL.startswith(("gpt-5", "gpt-6", "o")) else {}),
+)
+
 title_llm = ChatOpenAI(
     model=CHAT_MODEL,
     max_tokens=100,

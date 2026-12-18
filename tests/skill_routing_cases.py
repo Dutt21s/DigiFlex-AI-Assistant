@@ -1,0 +1,44 @@
+"""
+Labelled skill-routing cases (DFX-41): a message and the platform skill
+that should handle it, or None when ordinary chat should answer.
+
+Used by the deterministic search tests (test_upload_security.SkillRoutingTest)
+and the opt-in live test against the real routing model
+(test_skill_routing_live.py). The eval-suite version waits for DFX-16.
+"""
+
+CASES: list[tuple[str, str | None]] = [
+    # document-analysis
+    ("Summarize the PDF I uploaded to Space", "document-analysis"),
+    ("What does my uploaded contract say about termination?", "document-analysis"),
+    ("Find the pricing section in my uploaded files", "document-analysis"),
+    # web-research
+    ("do a research on new AI implementation in market", "web-research"),
+    ("Investigate the competitive landscape for EV charging companies and write up the findings", "web-research"),
+    ("Look into recent developments in solid-state batteries across the web and give me a report", "web-research"),
+    # data-analysis
+    ("Analyze my sales CSV and show the trends by region", "data-analysis"),
+    ("Which product category grew fastest in the spreadsheet I uploaded?", "data-analysis"),
+    ("Compute correlations between the columns in my Excel file", "data-analysis"),
+    # content-writing
+    ("Write a LinkedIn post announcing our product launch", "content-writing"),
+    ("Rewrite this email to sound more professional: hey send me the report asap", "content-writing"),
+    ("Draft a blog article about the benefits of remote work", "content-writing"),
+    # business-strategy
+    ("Should we expand into the European market? Give me recommendations", "business-strategy"),
+    ("Our customer churn keeps rising. What strategy should we take?", "business-strategy"),
+    ("Help me decide between raising prices or cutting costs for my bakery", "business-strategy"),
+    # meeting-summarization
+    ("Summarize this meeting transcript: Alice: we ship Friday. Bob: I'll fix the login bug by Thursday.", "meeting-summarization"),
+    ("What were the action items from these call notes? Priya owns the budget, Sam sends the deck.", "meeting-summarization"),
+    ("Pull out the decisions from today's standup notes: we agreed to drop feature X.", "meeting-summarization"),
+    # no skill: chat answers
+    ("hi", None),
+    ("thanks, that's great!", None),
+    ("what is 17 times 23?", None),
+    ("What is the capital of France?", None),
+    ("who are you?", None),
+    ("tell me a joke", None),
+    ("convert 5 km to miles", None),
+    ("How do I reverse a list in Python?", None),
+]

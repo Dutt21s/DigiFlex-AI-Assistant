@@ -172,19 +172,28 @@ class GraphAttachmentTest(unittest.TestCase):
         self.assertEqual(harness.RETRIEVE_SCOPES, [None])
         self.assertNotIn("ATTACHED FILES", self.sent()[0].content)
 
-    def test_attached_message_is_not_routed_to_a_skill_by_similarity(self):
-        orig = lb.skills_backend.match_skill
-        lb.skills_backend.match_skill = lambda text: ("data-analysis", 0.47, "semantic")
-        try:
+    def test_attached_message_is_not_routed_to_a_skill(self):
+        """Skills can't read attached files yet (DFX-99/DFX-105): a message
+        with attachments goes to chat even when the router would pick a
+        skill; only #slug still routes it (DFX-41 router)."""
+        from types import SimpleNamespace
+        from unittest import mock
+        sr = lb.skill_routing
+        doc = SimpleNamespace(skill_id="data-analysis", name="Data Analysis")
+        cand = {"skill_id": "data-analysis", "name": "Data Analysis", "description": "", "input_requirements": "",
+                "example_prompts": "", "keyword_score": 3.0, "keyword_rank": 1, "semantic_score": 0.6,
+                "semantic_rank": 1, "fused": 0.03}
+        with mock.patch.multiple(lb.skills_backend, _visible_docs=lambda: [doc], hybrid_search=lambda q, k=5: [cand],
+                                 explicit_skill=lambda t: "data-analysis" if "#data-analysis" in t else None), \
+                mock.patch.object(sr, "choose", return_value=sr.Choice(intent="analyse data", follow_up=False,
+                                                                       small_talk=False, skill_id="data-analysis", reason="fits")):
             routed = lb.skill_router_node({"messages": [human("analyse the file", DOCX)]})
             self.assertIsNone(routed["active_skill_id"])
             plain = lb.skill_router_node({"messages": [human("analyse the sales numbers")]})
             self.assertEqual(plain["active_skill_id"], "data-analysis")
-            lb.skills_backend.match_skill = lambda text: ("data-analysis", 1.0, "explicit")
             explicit = lb.skill_router_node({"messages": [human("#data-analysis this", DOCX)]})
             self.assertEqual(explicit["active_skill_id"], "data-analysis")
-        finally:
-            lb.skills_backend.match_skill = orig
+            self.assertEqual(explicit["active_skill_trigger"], "explicit")
 
 
 # ---------- real FAISS search with a file filter ----------

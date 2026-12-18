@@ -30,7 +30,7 @@ os.environ["LANGSMITH_TRACING"] = "false"
 # test_tool_approval swaps stub modules into sys.modules. Import the real
 # app with those set aside, then take the real copies back out so the stub
 # harness still gets its stubs whichever test file is imported first.
-_STUBBED = ["shared_backend", "file_gen_backend", "skills_backend", "langgraph_backend"]
+_STUBBED = ["shared_backend", "file_gen_backend", "skills_backend", "skill_routing", "langgraph_backend"]
 _saved = {name: sys.modules.pop(name) for name in _STUBBED if name in sys.modules}
 _TMP = tempfile.mkdtemp(prefix="upload-security-test-")
 _CWD = os.getcwd()
@@ -42,6 +42,8 @@ try:
     import file_gen_backend  # noqa: E402
     import api  # noqa: E402
     import skills_backend as skills  # noqa: E402
+    import skill_routing  # noqa: E402
+    import langgraph_backend as graph_backend  # noqa: E402  (the copy api uses)
     from fastapi.testclient import TestClient  # noqa: E402
 finally:
     os.chdir(_CWD)
@@ -1036,6 +1038,277 @@ class SkillFinalAnswerTest(unittest.TestCase):
         self.assertEqual(self.final_prompts, [])  # no extra call
 
 
+class SkillRoutingTest(unittest.TestCase):
+    """DFX-41: skills are chosen by intent: hybrid keyword + semantic search
+    for the top 5, then a model decision. The models are faked here; the
+    search runs for real (FTS5 + the local embedding model)."""
+
+    def setUp(self):
+        self.root = tempfile.mkdtemp(prefix="routing-", dir=_TMP)
+        os.chdir(self.root)
+        self._saved_db = db.DB_PATH
+        db.DB_PATH = os.path.join(self.root, "chatbot.db")
+        skills.ensure_platform_skills_seeded()
+        skills.rebuild_skills_index()
+        self.calls = []  # (candidate ids, previous skill name) per routing call
+        self.choice = self.pick("none", reason="no fit")
+        p = mock.patch.object(skill_routing, "choose", side_effect=self._choose)
+        p.start()
+        self.addCleanup(p.stop)
+
+    def tearDown(self):
+        db.DB_PATH = self._saved_db
+        os.chdir(_CWD)
+        skills.rebuild_skills_index()  # back to the import-time database
+
+    @staticmethod
+    def pick(skill_id, intent="", follow_up=False, small_talk=False, reason="because"):
+        return skill_routing.Choice(intent=intent, follow_up=follow_up, small_talk=small_talk,
+                                    skill_id=skill_id, reason=reason)
+
+    def _choose(self, messages, candidates, previous_name):
+        self.calls.append(([c["skill_id"] for c in candidates], previous_name))
+        if isinstance(self.choice, Exception):
+            raise self.choice
+        return self.choice
+
+    def route(self, text, **kw):
+        from langchain_core.messages import HumanMessage
+        return skill_routing.route([HumanMessage(content=text)], thread_id="t-routing", **kw)
+
+    def ids(self, query):
+        return [c["skill_id"] for c in skills.hybrid_search(query, 5)]
+
+    # ---- search ----
+
+    def test_hybrid_search_ranks_the_labelled_cases(self):
+        sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+        from skill_routing_cases import CASES
+        positives = [(m, s) for m, s in CASES if s]
+        top1 = sum(self.ids(m)[0] == s for m, s in positives)
+        for message, expected in positives:
+            self.assertIn(expected, self.ids(message), message)  # always among the 5 the model sees
+        self.assertGreaterEqual(top1 / len(positives), 0.8, f"top-1 {top1}/{len(positives)}")
+
+    def test_keyword_path_finds_words_only_in_the_instructions(self):
+        skills.create_skill("Release Checklist", "Prepare a software release.", "Engineering",
+                            "Walk through the steps, including verifying the Helm charts and Terraform plans.")
+        skills.publish_skill("release-checklist")
+        hits = skills.hybrid_search("please check my terraform plan", 5)
+        top = hits[0]
+        self.assertEqual(top["skill_id"], "release-checklist")
+        self.assertEqual(top["keyword_rank"], 1)  # "terraform" is only in its instructions
+
+    def test_semantic_path_finds_a_paraphrase_with_no_shared_words(self):
+        hits = skills.hybrid_search("who agreed to do what after the call with the client", 5)
+        self.assertEqual(hits[0]["skill_id"], "meeting-summarization")
+        self.assertIsNotNone(hits[0]["semantic_score"])
+
+    def test_candidates_carry_both_scores_and_ranks(self):
+        c = skills.hybrid_search("analyze my sales spreadsheet", 5)[0]
+        self.assertEqual(set(c) >= {"skill_id", "name", "description", "input_requirements", "keyword_score",
+                                    "keyword_rank", "semantic_score", "semantic_rank", "fused"}, True)
+        self.assertEqual(c["skill_id"], "data-analysis")
+        self.assertEqual(len(skills.hybrid_search("analyze my sales spreadsheet", 5)), 5)
+
+    def test_index_follows_publish_draft_disable_and_delete(self):
+        skills.create_skill("Haiku Coach", "Write haiku poems.", "Writing", "Help with haiku syllables.")
+        self.assertNotIn("haiku-coach", self.ids("haiku"))          # a draft isn't searchable
+        skills.publish_skill("haiku-coach")
+        self.assertEqual(self.ids("haiku")[0], "haiku-coach")
+        skills.update_skill_content("haiku-coach", skills.get_skill("haiku-coach")["content"].replace(
+            "Help with haiku syllables.", "Help with limericks."))
+        self.assertEqual(skills.keyword_ranking("limericks"), [])   # unpublished edit isn't indexed
+        skills.disable_skill("haiku-coach")
+        self.assertNotIn("haiku-coach", self.ids("haiku"))
+        skills.enable_skill("haiku-coach")
+        self.assertIn("haiku-coach", self.ids("haiku"))
+        skills.delete_skill("haiku-coach")
+        self.assertNotIn("haiku-coach", self.ids("haiku"))
+
+    def test_another_users_skills_are_not_candidates(self):
+        with request_context.use(request_context.RequestContext("alice", "acme")):
+            skills.create_skill("Alice Secret Tool", "Alice's private onboarding helper.", "HR", "Onboard people.")
+            skills.publish_skill("alice-secret-tool")
+            self.assertIn("alice-secret-tool", self.ids("onboarding helper"))
+        self.assertNotIn("alice-secret-tool", self.ids("onboarding helper"))
+        self.assertEqual([s for s, _ in skills.keyword_ranking("onboarding")], [])
+
+    def test_search_is_fast(self):
+        import time
+        skills.hybrid_search("warm up", 5)
+        start = time.perf_counter()
+        for _ in range(10):
+            skills.hybrid_search("research the electric vehicle charging market", 5)
+        per_call_ms = (time.perf_counter() - start) * 100
+        self.assertLess(per_call_ms, 50, f"{per_call_ms:.1f} ms per search")
+
+    # ---- decisions ----
+
+    def test_one_call_picks_from_the_top_five(self):
+        self.choice = self.pick("web-research", intent="web research on AI adoption", reason="asks for research")
+        r = self.route("do a research on new AI implementation in market")
+        self.assertEqual((r.skill_id, r.trigger, r.intent, r.reason),
+                         ("web-research", "intent", "web research on AI adoption", "asks for research"))
+        self.assertEqual(len(self.calls), 1)  # one model call per turn
+        self.assertEqual(len(self.calls[0][0]), 5)
+        self.assertEqual(self.calls[0][0][0], "web-research")  # best search match first
+        self.assertGreater(r.confidence, 0)
+
+    def test_the_model_can_choose_none(self):
+        self.choice = self.pick("none", intent="quick definition", reason="a quick question")
+        r = self.route("define the word analyze")
+        self.assertIsNone(r.skill_id)
+        self.assertEqual((r.trigger, r.reason), ("none", "a quick question"))
+
+    def test_an_invented_skill_id_is_ignored(self):
+        self.choice = self.pick("made-up-skill")
+        r = self.route("write a post for our product")
+        self.assertIsNone(r.skill_id)
+        self.assertIn("unknown skill", r.reason)
+
+    def test_small_talk_goes_to_chat_even_if_a_skill_is_named(self):
+        self.choice = self.pick("content-writing", small_talk=True, reason="a greeting")
+        self.assertIsNone(self.route("hi there").skill_id)
+
+    def test_explicit_slug_needs_no_model(self):
+        r = self.route("#content-writing make this shorter")
+        self.assertEqual((r.skill_id, r.trigger, r.confidence), ("content-writing", "explicit", 1.0))
+        self.assertEqual(self.calls, [])
+
+    def test_attachments_go_to_chat_unless_slug(self):
+        self.assertIsNone(self.route("analyse the file", has_attachments=True).skill_id)
+        self.assertEqual(self.route("#data-analysis analyse the file", has_attachments=True).skill_id, "data-analysis")
+        self.assertEqual(self.calls, [])
+
+    def test_follow_up_stays_with_the_previous_skill(self):
+        self.choice = self.pick("none", intent="make the AI research report shorter", follow_up=True)
+        r = self.route("make it shorter", previous_skill_id="web-research")
+        self.assertEqual((r.skill_id, r.trigger), ("web-research", "follow_up"))
+        self.assertEqual(self.calls[0][1], "Web Research")  # the model is told which skill ran
+
+    def test_thanks_after_a_skill_goes_to_chat(self):
+        # The model may flag "thanks" as both small talk and a follow-up.
+        self.choice = self.pick("none", intent="thanks", follow_up=True, small_talk=True)
+        self.assertIsNone(self.route("thanks!", previous_skill_id="content-writing").skill_id)
+
+    def test_a_skill_answer_streams_once(self):
+        """DFX-113: the skill's streamed tokens and its finished message
+        were both sent, doubling the answer."""
+        import json as _json
+        from langchain_core.language_models.fake_chat_models import GenericFakeChatModel
+        from langchain_core.messages import AIMessage, HumanMessage
+
+        def run_skill(skill_id, user_input, thread_id="", history=None):
+            fake = GenericFakeChatModel(messages=iter([AIMessage(content="You're very welcome indeed!")]))
+            text = "".join(c.content for c in fake.stream("hi"))  # streams inside the node, like the real model
+            return {"content": text, "skill_name": "Content Writing", "success": True, "error": None}
+
+        route = skill_routing.Route("content-writing", "intent", 0.03)
+        with mock.patch.object(graph_backend.skill_routing, "route", return_value=route), \
+                mock.patch.object(graph_backend.skills_backend, "execute_skill", side_effect=run_skill), \
+                mock.patch.object(api, "maybe_generate_title", return_value=None):
+            events = [_json.loads(e[6:]) for e in api._stream_graph_events(
+                {"messages": [HumanMessage(content="write something")]}, "t-dfx113")]
+        tokens = [e["text"] for e in events if e["type"] == "token"]
+        done = next(e for e in events if e["type"] == "done")
+        self.assertGreater(len(tokens), 1)  # still streamed token by token
+        self.assertEqual("".join(tokens), "You're very welcome indeed!")
+        self.assertEqual(done["full_text"], "You're very welcome indeed!")
+        self.assertEqual([e["skill_name"] for e in events if e["type"] == "skill_selected"], ["Content Writing"])
+
+    def test_a_skill_answer_that_did_not_stream_is_still_sent(self):
+        import json as _json
+        from langchain_core.messages import HumanMessage
+        route = skill_routing.Route("content-writing", "intent", 0.03)
+        with mock.patch.object(graph_backend.skill_routing, "route", return_value=route), \
+                mock.patch.object(graph_backend.skills_backend, "execute_skill",
+                                  return_value={"content": "Skill error text", "skill_name": "Content Writing"}), \
+                mock.patch.object(api, "maybe_generate_title", return_value=None):
+            events = [_json.loads(e[6:]) for e in api._stream_graph_events(
+                {"messages": [HumanMessage(content="write something")]}, "t-dfx113b")]
+        self.assertEqual(next(e for e in events if e["type"] == "done")["full_text"], "Skill error text")
+
+    def test_a_new_topic_leaves_the_previous_skill(self):
+        self.choice = self.pick("none", intent="capital of France", reason="a fact")
+        self.assertIsNone(self.route("what's the capital of France?", previous_skill_id="web-research").skill_id)
+
+    def test_follow_up_to_a_disabled_skill_is_not_kept(self):
+        skills.create_skill("Pitch Coach", "Coach a sales pitch.", "Sales", "Improve the pitch.")
+        skills.publish_skill("pitch-coach")
+        skills.disable_skill("pitch-coach")
+        self.choice = self.pick("none", follow_up=True)
+        r = self.route("make it shorter", previous_skill_id="pitch-coach")
+        self.assertIsNone(r.skill_id)
+        self.assertEqual(self.calls[0][1], None)  # the model isn't told about it
+
+    def test_search_uses_the_previous_user_message_too(self):
+        from langchain_core.messages import AIMessage, HumanMessage
+        msgs = [HumanMessage(content="summarize this meeting transcript: we ship friday"),
+                AIMessage(content="Decisions: ship Friday."), HumanMessage(content="and the action items?")]
+        self.assertEqual(skill_routing.search_query(msgs),
+                         "summarize this meeting transcript: we ship friday\nand the action items?")
+        skill_routing.route(msgs)
+        self.assertEqual(self.calls[0][0][0], "meeting-summarization")
+
+    def test_an_empty_model_answer_falls_back_too(self):
+        self.choice = None  # what a model without structured output returns
+        r = self.route("Summarize this meeting transcript and list the action items")
+        self.assertEqual((r.skill_id, r.trigger), ("meeting-summarization", "fallback"))
+
+    def test_a_routing_crash_never_breaks_the_reply(self):
+        from langchain_core.messages import HumanMessage
+        with mock.patch.object(graph_backend.skill_routing, "route", side_effect=RuntimeError("boom")):
+            out = graph_backend.skill_router_node({"messages": [HumanMessage(content="hello")]})
+        self.assertIsNone(out["active_skill_id"])
+
+    def test_model_failure_falls_back_to_similarity(self):
+        self.choice = RuntimeError("no key")
+        r = self.route("Summarize this meeting transcript and list the action items")
+        self.assertEqual((r.skill_id, r.trigger), ("meeting-summarization", "fallback"))
+        self.assertIn("routing model unavailable", r.reason)
+        self.assertEqual(len(r.candidates), 5)  # still logged
+        self.assertIsNone(self.route("what is 2 + 2").skill_id)
+
+    def test_every_turn_is_logged_and_listed_per_user(self):
+        self.choice = self.pick("web-research", intent="web research", reason="research")
+        self.route("research the EV market")
+        self.route("#content-writing a post")
+        client = TestClient(api.app)
+        rows = client.get("/api/skills/routing-log", params={"limit": 5}).json()
+        self.assertEqual([r["trigger"] for r in rows], ["explicit", "intent"])
+        first = rows[1]
+        self.assertEqual((first["message"], first["intent"], first["chosen_skill_id"], first["reason"]),
+                         ("research the EV market", "web research", "web-research", "research"))
+        self.assertEqual(len(first["candidates"]), 5)
+        self.assertEqual(set(first["candidates"][0]), {"skill_id", "keyword_score", "keyword_rank",
+                                                       "semantic_score", "semantic_rank", "fused"})
+        with mock.patch.dict(os.environ, {"DFX_TRUST_CONTEXT_HEADERS": "1"}):
+            other = client.get("/api/skills/routing-log", headers={"X-User-Id": "bob", "X-Workspace-Id": "acme"})
+        self.assertEqual(other.json(), [])
+
+    def test_graph_remembers_the_skill_for_a_follow_up_and_passes_history(self):
+        from langchain_core.messages import AIMessage, HumanMessage
+        lb = graph_backend
+        self.assertIs(lb.skill_routing, skill_routing)
+        self.choice = self.pick("none", intent="shorter research report", follow_up=True)
+        history = [HumanMessage(content="research EV charging"), AIMessage(content="Long report …"),
+                   HumanMessage(content="make it shorter")]
+        out = lb.skill_router_node({"messages": history, "last_skill_id": "web-research"},
+                                   {"configurable": {"thread_id": "t1"}})
+        self.assertEqual((out["active_skill_id"], out["active_skill_trigger"], out["last_skill_id"]),
+                         ("web-research", "follow_up", "web-research"))
+        with mock.patch.object(lb.skills_backend, "execute_skill",
+                               return_value={"content": "Short report", "skill_name": "Web Research"}) as run:
+            lb.skill_execution_node({"messages": history, **out}, {"configurable": {"thread_id": "t1"}})
+        sent = run.call_args.kwargs["history"]
+        self.assertEqual([m.content for m in sent], ["research EV charging", "Long report …"])
+        # A chat turn clears it.
+        self.choice = self.pick("none", intent="hello", small_talk=True)
+        out = lb.skill_router_node({"messages": [HumanMessage(content="hi")], "last_skill_id": "web-research"})
+        self.assertIsNone(out["last_skill_id"])
+
+
 class MigrationTest(unittest.TestCase):
     """DFX-15: versioned migrations run by themselves and keep existing data."""
 
@@ -1050,7 +1323,11 @@ class MigrationTest(unittest.TestCase):
                      # The chat search index (DFX-109) and FTS5's own tables behind it: rows
                      # are keyed by thread_id and scoped through `threads`, like checkpoints.
                      "thread_search", "thread_search_data", "thread_search_idx", "thread_search_content",
-                     "thread_search_docsize", "thread_search_config"}
+                     "thread_search_docsize", "thread_search_config",
+                     # The skill search index (DFX-41): rows are skills, visibility comes
+                     # from a join to `skills`.
+                     "skill_search", "skill_search_data", "skill_search_idx", "skill_search_content",
+                     "skill_search_docsize", "skill_search_config"}
 
     def owner_indexed(self, conn, table):
         for (name,) in conn.execute("SELECT name FROM sqlite_master WHERE type='index' AND tbl_name=?", (table,)):
@@ -1063,7 +1340,7 @@ class MigrationTest(unittest.TestCase):
 
     def test_fresh_database_has_owner_columns_and_indexes_everywhere(self):
         path = os.path.join(self.root, "fresh.db")
-        self.assertEqual(db.migrate(path), [1, 2, 3, 4])
+        self.assertEqual(db.migrate(path), [1, 2, 3, 4, 5])
         conn = sqlite3.connect(path)
         tables = {r[0] for r in conn.execute("SELECT name FROM sqlite_master WHERE type='table'")} - self.SYSTEM_TABLES
         self.assertGreaterEqual(tables, {"documents", "threads", "tool_policies", "tool_approval_decisions", "skills",
@@ -1072,7 +1349,8 @@ class MigrationTest(unittest.TestCase):
             cols = {r[1] for r in conn.execute(f"PRAGMA table_info({t})")}
             self.assertLessEqual({"workspace_id", "user_id"}, cols, t)
             self.assertTrue(self.owner_indexed(conn, t), f"{t} has no index on (workspace_id, user_id)")
-        self.assertIn("thread_search", {r[0] for r in conn.execute("SELECT name FROM sqlite_master")})
+        names = {r[0] for r in conn.execute("SELECT name FROM sqlite_master")}
+        self.assertLessEqual({"thread_search", "skill_search", "skill_routing_log"}, names)
         self.assertEqual(conn.execute("PRAGMA journal_mode").fetchone()[0], "wal")
         self.assertEqual(db.migrate(path), [])  # already current
 
@@ -1096,7 +1374,7 @@ class MigrationTest(unittest.TestCase):
         conn.commit()
         conn.close()
 
-        self.assertEqual(db.migrate(path), [1, 2, 3, 4])
+        self.assertEqual(db.migrate(path), [1, 2, 3, 4, 5])
         conn = sqlite3.connect(path)
         (row,) = conn.execute("SELECT workspace_id, user_id, filename, file_path, rag_chunks, size FROM documents").fetchall()
         new_path = os.path.join("data", "default", "default", "uploads", "a" * 32 + ".txt")
@@ -1119,7 +1397,7 @@ class MigrationTest(unittest.TestCase):
                 db.migrate(path)
         conn = sqlite3.connect(path)
         self.assertNotIn("half_done", {r[0] for r in conn.execute("SELECT name FROM sqlite_master")})
-        self.assertEqual([r[0] for r in conn.execute("SELECT version FROM schema_migrations ORDER BY 1")], [1, 2, 3, 4])
+        self.assertEqual([r[0] for r in conn.execute("SELECT version FROM schema_migrations ORDER BY 1")], [1, 2, 3, 4, 5])
 
 
 class TwoUsersTest(ApiTestBase):
