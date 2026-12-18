@@ -13,6 +13,7 @@ import threading
 from shared_backend import llm, title_llm, search_tool, retrieve_documents, load_attachment_text
 from file_gen_backend import generate_file
 import skills_backend
+import skill_routing
 import tool_policy_backend
 import context_backend
 import threads_backend
@@ -103,32 +104,41 @@ class ChatState(TypedDict):
     active_skill_id: Optional[str]
     active_skill_confidence: Optional[float]
     active_skill_trigger: Optional[str]
+    # The skill that answered the previous turn (None after a chat turn), so
+    # a follow-up like "make it shorter" can stay with it (DFX-41).
+    last_skill_id: Optional[str]
 
 
 # ========== Agent Skills: router + execution node ==========
 #
-# Entry point for every turn. Runs BEFORE the main chat_node, as a
-# deterministic (non-LLM-judgment) pre-step: explicit "#skill-slug" mention
-# first, then semantic similarity against published skills. No match routes
-# straight into the existing, completely unmodified chat_node — ordinary
-# chat behavior is unaffected whenever no skill applies.
+# Entry point for every turn: skill_routing.route works out what the user
+# wants, searches the skill library (keyword + semantic, top 5) and lets the
+# model pick one skill or none (DFX-41). #slug always wins; follow-ups stay
+# with the previous skill. No skill routes to the unchanged chat_node.
 
-def skill_router_node(state: ChatState):
-    last_human = next((m for m in reversed(state["messages"]) if isinstance(m, HumanMessage)), None)
+_NO_SKILL = {"active_skill_id": None, "active_skill_confidence": None, "active_skill_trigger": None}
+
+
+def skill_router_node(state: ChatState, config=None):
+    messages = state["messages"]
+    last_human = next((m for m in reversed(messages) if isinstance(m, HumanMessage)), None)
     if last_human is None or not last_human.content:
-        return {"active_skill_id": None, "active_skill_confidence": None, "active_skill_trigger": None}
-
-    match = skills_backend.match_skill(last_human.content)
-    # Skills don't see attached files yet, so a message with attachments is
-    # never routed to one by similarity ("analyse the file" matched
-    # data-analysis); only an explicit #skill mention still routes (DFX-99).
-    if match is not None and match[2] != "explicit" and attachments.attachments_of(last_human):
-        match = None
-    if match is None:
-        return {"active_skill_id": None, "active_skill_confidence": None, "active_skill_trigger": None}
-
-    skill_id, confidence, trigger = match
-    return {"active_skill_id": skill_id, "active_skill_confidence": confidence, "active_skill_trigger": trigger}
+        return {**_NO_SKILL, "last_skill_id": None}
+    thread_id = (config or {}).get("configurable", {}).get("thread_id", "")
+    try:
+        route = skill_routing.route(
+            messages,
+            previous_skill_id=state.get("last_skill_id"),
+            has_attachments=bool(attachments.attachments_of(last_human)),
+            thread_id=thread_id,
+        )
+    except Exception:  # routing must never break a reply: chat answers instead
+        logging.getLogger(__name__).exception("Skill routing failed; answering with chat")
+        return {**_NO_SKILL, "last_skill_id": None}
+    if route.skill_id is None:
+        return {**_NO_SKILL, "last_skill_id": None}
+    return {"active_skill_id": route.skill_id, "active_skill_confidence": route.confidence,
+            "active_skill_trigger": route.trigger, "last_skill_id": route.skill_id}
 
 
 def route_after_skill_router(state: ChatState):
@@ -140,7 +150,8 @@ def skill_execution_node(state: ChatState, config):
     skill_id = state["active_skill_id"]
     thread_id = config.get("configurable", {}).get("thread_id", "")
 
-    result = skills_backend.execute_skill(skill_id, last_human.content if last_human else "", thread_id)
+    history = skill_routing.follow_up_history(state["messages"]) if state.get("active_skill_trigger") == "follow_up" else None
+    result = skills_backend.execute_skill(skill_id, last_human.content if last_human else "", thread_id, history=history)
 
     ai_msg = AIMessage(
         content=result["content"],

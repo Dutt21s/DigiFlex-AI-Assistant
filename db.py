@@ -299,11 +299,44 @@ def _m4_chat_search_index(conn) -> None:
     """)
 
 
+def _m5_skill_routing(conn) -> None:
+    """Skill routing by intent (DFX-41).
+
+    * skill_search: a keyword (FTS5/BM25) index of each published skill,
+      rebuilt from the skills table by skills_backend.rebuild_skills_index;
+      visibility comes from a join to `skills`, like chat search.
+    * skill_routing_log: one row per routed turn: the intent, the top
+      candidates with their scores, the choice and why."""
+    _run(conn, """
+        CREATE VIRTUAL TABLE IF NOT EXISTS skill_search
+            USING fts5(skill_id UNINDEXED, name, description, prompts, body,
+                       tokenize = 'porter unicode61 remove_diacritics 2');
+        CREATE TABLE IF NOT EXISTS skill_routing_log (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            workspace_id TEXT NOT NULL DEFAULT 'default',
+            user_id TEXT NOT NULL DEFAULT 'default',
+            thread_id TEXT NOT NULL DEFAULT '',
+            message TEXT NOT NULL DEFAULT '',
+            intent TEXT NOT NULL DEFAULT '',
+            follow_up INTEGER NOT NULL DEFAULT 0,
+            candidates TEXT NOT NULL DEFAULT '[]',
+            chosen_skill_id TEXT,
+            trigger_type TEXT NOT NULL DEFAULT '',
+            reason TEXT NOT NULL DEFAULT '',
+            latency_ms INTEGER NOT NULL DEFAULT 0,
+            created_at TEXT NOT NULL
+        );
+        CREATE INDEX IF NOT EXISTS skill_routing_log_by_owner
+            ON skill_routing_log (workspace_id, user_id, created_at);
+    """)
+
+
 MIGRATIONS: list[tuple[int, str, Callable]] = [
     (1, "base tables", _m1_base_tables),
     (2, "scope by user and workspace", _m2_scope_by_user_and_workspace),
     (3, "files under data/{workspace}/{user}", _m3_files_under_data),
     (4, "chat search index", _m4_chat_search_index),
+    (5, "skill search index and routing log", _m5_skill_routing),
 ]
 
 

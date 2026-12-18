@@ -64,6 +64,9 @@ import shared_backend  # noqa: E402
 
 shared_backend.llm = FakeChatModel()
 shared_backend.title_llm = FakeChatModel()
+# Skill routing (DFX-41): the fake can't give a structured answer, so the
+# router uses its offline similarity fallback; nothing reaches OpenAI.
+shared_backend.router_llm = FakeChatModel()
 
 import api  # noqa: E402  (imports langgraph_backend, which picks up the fake model)
 
