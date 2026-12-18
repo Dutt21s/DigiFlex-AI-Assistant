@@ -67,6 +67,12 @@ AVAILABLE_TOOLS = {
 }
 
 MAX_SKILL_STEPS = 6
+# Sent when a skill is still calling tools after MAX_SKILL_STEPS (DFX-111).
+FINAL_ANSWER_PROMPT = (
+    "You have used all the tool calls available for this request. Do not ask for more. "
+    "Write your final answer now from the results above, following your instructions. "
+    "If something could not be confirmed, say so briefly."
+)
 SKILL_MATCH_THRESHOLD = 0.45  # cosine similarity floor for an automatic match
 EXPLICIT_TAG_RE = re.compile(r"#([a-z0-9][a-z0-9\-]*)")
 FRONTMATTER_RE = re.compile(r"^---\n(.*?)\n---\n?(.*)$", re.DOTALL)
@@ -623,7 +629,12 @@ def execute_skill(skill_id: str, user_input: str, thread_id: str = "") -> dict:
                             result_text = f"Tool error: {e}"
                     messages.append(ToolMessage(content=result_text, tool_call_id=tool_call["id"]))
             final_message = messages[-1]
-            final_text = final_message.content if isinstance(final_message, AIMessage) else ""
+            if not isinstance(final_message, AIMessage):
+                # Out of steps while still calling tools (DFX-111): one last
+                # call without tools, so the skill answers from what it found.
+                messages.append(HumanMessage(content=FINAL_ANSWER_PROMPT))
+                final_message = llm.invoke(messages)
+            final_text = final_message.content
         else:
             response = llm.invoke(messages)
             final_text = response.content
