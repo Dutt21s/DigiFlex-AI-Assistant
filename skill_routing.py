@@ -85,7 +85,8 @@ Candidate skills (best search matches first):
 
 Reply with:
 - intent: the latest request, self-contained, at most 12 words
-- follow_up: true only if the latest message continues or refines what the previous skill produced
+- follow_up: true only if the latest message asks to change, continue or redo what the previous
+  skill produced (thanks or praise is not a follow-up)
 - small_talk: true for greetings, thanks, chit-chat or questions about the assistant itself
 - skill_id: one of {ids}, or none
 - reason: at most 12 words"""
@@ -181,10 +182,12 @@ def _route(messages, text, previous_skill_id, has_attachments) -> Route:
         return fb
 
     base = dict(intent=choice.intent, follow_up=choice.follow_up, candidates=summary)
-    if choice.follow_up and previous:
-        return Route(previous, "follow_up", None, reason="continues the previous skill's work", **base)
+    # Small talk first: "thanks" after a skill's answer can look like a
+    # follow-up to the model, but chat should answer it.
     if choice.small_talk:
         return Route(None, "none", None, reason=choice.reason or "small talk", **base)
+    if choice.follow_up and previous:
+        return Route(previous, "follow_up", None, reason="continues the previous skill's work", **base)
     chosen = next((c for c in candidates if c["skill_id"] == choice.skill_id), None)
     if chosen is None:
         why = choice.reason if choice.skill_id.lower() == "none" else f"model chose unknown skill {choice.skill_id!r}"

@@ -1187,6 +1187,48 @@ class SkillRoutingTest(unittest.TestCase):
         self.assertEqual((r.skill_id, r.trigger), ("web-research", "follow_up"))
         self.assertEqual(self.calls[0][1], "Web Research")  # the model is told which skill ran
 
+    def test_thanks_after_a_skill_goes_to_chat(self):
+        # The model may flag "thanks" as both small talk and a follow-up.
+        self.choice = self.pick("none", intent="thanks", follow_up=True, small_talk=True)
+        self.assertIsNone(self.route("thanks!", previous_skill_id="content-writing").skill_id)
+
+    def test_a_skill_answer_streams_once(self):
+        """DFX-113: the skill's streamed tokens and its finished message
+        were both sent, doubling the answer."""
+        import json as _json
+        from langchain_core.language_models.fake_chat_models import GenericFakeChatModel
+        from langchain_core.messages import AIMessage, HumanMessage
+
+        def run_skill(skill_id, user_input, thread_id="", history=None):
+            fake = GenericFakeChatModel(messages=iter([AIMessage(content="You're very welcome indeed!")]))
+            text = "".join(c.content for c in fake.stream("hi"))  # streams inside the node, like the real model
+            return {"content": text, "skill_name": "Content Writing", "success": True, "error": None}
+
+        route = skill_routing.Route("content-writing", "intent", 0.03)
+        with mock.patch.object(graph_backend.skill_routing, "route", return_value=route), \
+                mock.patch.object(graph_backend.skills_backend, "execute_skill", side_effect=run_skill), \
+                mock.patch.object(api, "maybe_generate_title", return_value=None):
+            events = [_json.loads(e[6:]) for e in api._stream_graph_events(
+                {"messages": [HumanMessage(content="write something")]}, "t-dfx113")]
+        tokens = [e["text"] for e in events if e["type"] == "token"]
+        done = next(e for e in events if e["type"] == "done")
+        self.assertGreater(len(tokens), 1)  # still streamed token by token
+        self.assertEqual("".join(tokens), "You're very welcome indeed!")
+        self.assertEqual(done["full_text"], "You're very welcome indeed!")
+        self.assertEqual([e["skill_name"] for e in events if e["type"] == "skill_selected"], ["Content Writing"])
+
+    def test_a_skill_answer_that_did_not_stream_is_still_sent(self):
+        import json as _json
+        from langchain_core.messages import HumanMessage
+        route = skill_routing.Route("content-writing", "intent", 0.03)
+        with mock.patch.object(graph_backend.skill_routing, "route", return_value=route), \
+                mock.patch.object(graph_backend.skills_backend, "execute_skill",
+                                  return_value={"content": "Skill error text", "skill_name": "Content Writing"}), \
+                mock.patch.object(api, "maybe_generate_title", return_value=None):
+            events = [_json.loads(e[6:]) for e in api._stream_graph_events(
+                {"messages": [HumanMessage(content="write something")]}, "t-dfx113b")]
+        self.assertEqual(next(e for e in events if e["type"] == "done")["full_text"], "Skill error text")
+
     def test_a_new_topic_leaves_the_previous_skill(self):
         self.choice = self.pick("none", intent="capital of France", reason="a fact")
         self.assertIsNone(self.route("what's the capital of France?", previous_skill_id="web-research").skill_id)

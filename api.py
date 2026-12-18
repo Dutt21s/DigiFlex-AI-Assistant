@@ -153,6 +153,7 @@ def _stream_graph_events(graph_input, thread_id: str):
     accumulated = ""
     got_text = False
     skill_event_sent = False
+    skill_streamed = False  # the skill's own model call already streamed its text
 
     try:
         for chunk, metadata in chatbot.stream(graph_input, config=config, stream_mode="messages"):
@@ -174,17 +175,25 @@ def _stream_graph_events(graph_input, thread_id: str):
             # langgraph_backend.skill_execution_node) — surface it once as
             # its own event before the token text, so the frontend can show
             # a "Using: <Skill Name>" indicator.
-            if node == "skill_execution" and not skill_event_sent:
+            if node == "skill_execution":
                 meta = getattr(chunk, "additional_kwargs", None) or {}
                 if meta.get("skill_id"):
-                    yield _sse(
-                        "skill_selected",
-                        skill_id=meta.get("skill_id"),
-                        skill_name=meta.get("skill_name"),
-                        confidence=meta.get("confidence"),
-                        trigger=meta.get("trigger"),
-                    )
-                    skill_event_sent = True
+                    # The node's finished message (it carries the skill's id).
+                    if not skill_event_sent:
+                        yield _sse(
+                            "skill_selected",
+                            skill_id=meta.get("skill_id"),
+                            skill_name=meta.get("skill_name"),
+                            confidence=meta.get("confidence"),
+                            trigger=meta.get("trigger"),
+                        )
+                        skill_event_sent = True
+                    # Its text already arrived token by token from the skill's
+                    # own model call; sending it again doubled the answer (DFX-113).
+                    if skill_streamed:
+                        continue
+                elif chunk.content:
+                    skill_streamed = True
 
             if node not in ("chat_node", "skill_execution"):
                 continue
