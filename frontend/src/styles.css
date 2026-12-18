@@ -431,16 +431,40 @@ input[type="text"], input:not([type]), textarea, select, .composer-input input {
 
 .cite-count { font-size: 0.85em; }
 
-.cite-popover {
+/* The multi-source badge's number is a real button (DFX-112). */
+.cite-trigger {
+  all: unset;
+  display: inline-flex;
+  align-items: center;
+  gap: 2px;
+  cursor: pointer;
+  border-radius: 6px;
+}
+.cite-trigger:focus-visible,
+.cite-arrow:focus-visible,
+.cite-popover-link:focus-visible { outline: 2px solid var(--chat-focus, var(--accent)); outline-offset: 2px; }
+
+/* Sits directly on the badge (no gap); its transparent bottom padding is
+   the bridge the pointer crosses to reach the card. */
+.cite-popover-bridge {
   position: absolute;
-  bottom: 130%;
+  bottom: 100%;
   left: 0;
+  padding-bottom: 6px;
+  z-index: 50;
+  font-size: 1rem; /* undo the badge's small, superscript text */
+  vertical-align: baseline;
+}
+.cite-popover-bridge.is-below { bottom: auto; top: 100%; padding-bottom: 0; padding-top: 6px; }
+.cite-popover-bridge.is-right { left: auto; right: 0; }
+
+.cite-popover {
+  display: block;
   background: var(--panel-2);
   border: 1px solid var(--border);
   border-radius: 8px;
   padding: 8px;
   min-width: 230px;
-  z-index: 50;
   box-shadow: 0 6px 18px rgba(0,0,0,0.45);
 }
 
@@ -463,7 +487,6 @@ input[type="text"], input:not([type]), textarea, select, .composer-input input {
   display: inline-flex;
 }
 
-.cite-arrow:disabled { opacity: 0.4; cursor: default; }
 
 .cite-popover-link {
   display: block;
@@ -1395,7 +1418,9 @@ textarea { width: 100%; resize: vertical; }
 .app-shell .chat-message { font-size: 15px; line-height: 1.8; overflow-wrap: anywhere; min-width: 0; }
 .app-shell .chat-message.user { background: var(--panel); border: 0; border-radius: 18px 18px 4px 18px; padding: 12px 20px; white-space: pre-wrap; max-width: 85%; }
 .app-shell .chat-message.assistant { max-width: 100%; width: 100%; padding: 0; }
-.app-shell .assistant-message { overflow-x: auto; }
+/* Wide tables scroll sideways on their own (code blocks already do), so the
+   message itself doesn't clip citation cards (DFX-112). */
+.app-shell .assistant-message table { display: block; max-width: 100%; overflow-x: auto; }
 .app-shell .assistant-message ol { list-style: decimal; }
 .app-shell .assistant-message ul { list-style: disc; }
 .app-shell .status-line { font-size: 13px; }
