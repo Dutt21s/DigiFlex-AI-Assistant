@@ -41,6 +41,7 @@ try:
     import documents_backend as docs  # noqa: E402
     import file_gen_backend  # noqa: E402
     import api  # noqa: E402
+    import skills_backend as skills  # noqa: E402
     from fastapi.testclient import TestClient  # noqa: E402
 finally:
     os.chdir(_CWD)
@@ -956,6 +957,83 @@ class ChatSearchTest(ApiTestBase):
             elapsed_ms = (time.perf_counter() - start) * 1000
             self.assertTrue(data["results"])
             self.assertLess(elapsed_ms, 150, f"search for {q!r} took {elapsed_ms:.1f} ms")
+
+
+class SkillFinalAnswerTest(unittest.TestCase):
+    """DFX-111: a skill still calling tools when it runs out of steps answers
+    from what it found instead of returning nothing."""
+
+    def setUp(self):
+        # A fresh folder and database of its own, with the platform skills
+        # seeded into it (never the project's own chatbot.db).
+        self.root = tempfile.mkdtemp(prefix="skills-", dir=_TMP)
+        os.chdir(self.root)
+        self._saved_db = db.DB_PATH
+        db.DB_PATH = os.path.join(self.root, "chatbot.db")
+        skills.ensure_platform_skills_seeded()
+        self.searches = []
+        self.final_prompts = []
+        test = self
+
+        from langchain_core.tools import tool
+        from langchain_core.messages import AIMessage
+
+        @tool
+        def web_search(query: str) -> str:
+            """Search the web."""
+            test.searches.append(query)
+            return f"result for {query}"
+
+        class FakeLLM:
+            def __init__(self, answer_after=None):
+                self.answer_after = answer_after  # None: keep calling tools forever
+
+            def bind_tools(self, tools, **kw):
+                outer = self
+
+                class Bound:
+                    calls = 0
+
+                    def invoke(self, messages):
+                        Bound.calls += 1
+                        if outer.answer_after is not None and Bound.calls > outer.answer_after:
+                            return AIMessage(content="Answer within the limit.")
+                        return AIMessage(content="", tool_calls=[
+                            {"name": "web_search", "args": {"query": f"q{Bound.calls}"}, "id": f"c{Bound.calls}"}])
+                return Bound()
+
+            def invoke(self, messages):  # the unbound final call
+                test.final_prompts.append(messages[-1].content)
+                seen = [m.content for m in messages if type(m).__name__ == "ToolMessage"]
+                return AIMessage(content=f"Report from {len(seen)} results: {seen[0]} … {seen[-1]}")
+
+        self.FakeLLM = FakeLLM
+        patcher = mock.patch.dict(skills.AVAILABLE_TOOLS, {"web_search": web_search})
+        patcher.start()
+        self.addCleanup(patcher.stop)
+
+    def tearDown(self):
+        db.DB_PATH = self._saved_db
+        os.chdir(_CWD)
+
+    def run_skill(self, llm):
+        with mock.patch.object(skills, "llm", llm):
+            return skills.execute_skill("web-research", "research new AI implementations", "t-dfx111")
+
+    def test_out_of_steps_still_answers_from_the_results(self):
+        out = self.run_skill(self.FakeLLM(answer_after=None))
+        self.assertTrue(out["success"])
+        self.assertEqual(len(self.searches), skills.MAX_SKILL_STEPS)  # the step limit still holds
+        self.assertEqual(self.final_prompts, [skills.FINAL_ANSWER_PROMPT])
+        self.assertEqual(out["content"], f"Report from {skills.MAX_SKILL_STEPS} results: result for q1 … "
+                                         f"result for q{skills.MAX_SKILL_STEPS}")
+        self.assertNotIn("didn't produce a final answer", out["content"])
+
+    def test_an_answer_within_the_limit_is_unchanged(self):
+        out = self.run_skill(self.FakeLLM(answer_after=2))
+        self.assertEqual(out["content"], "Answer within the limit.")
+        self.assertEqual(len(self.searches), 2)
+        self.assertEqual(self.final_prompts, [])  # no extra call
 
 
 class MigrationTest(unittest.TestCase):
