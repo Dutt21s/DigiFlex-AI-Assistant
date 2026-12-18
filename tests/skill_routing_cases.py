@@ -42,3 +42,15 @@ CASES: list[tuple[str, str | None]] = [
     ("convert 5 km to miles", None),
     ("How do I reverse a list in Python?", None),
 ]
+
+
+# Messages with attached files (DFX-105): (message, attached file names, expected).
+ATTACHMENT_CASES: list[tuple[str, list[str], str | None]] = [
+    ("analyse the file", ["q3_sales.csv"], "data-analysis"),
+    ("which region grew fastest?", ["regional_revenue.xlsx"], "data-analysis"),
+    ("", ["standup_transcript.txt"], "meeting-summarization"),
+    ("summarize the decisions and action items", ["board_meeting_notes.docx"], "meeting-summarization"),
+    ("what does this contract say about termination?", ["supplier_contract.pdf"], "document-analysis"),
+    ("make this email sound more professional", ["draft_email.txt"], "content-writing"),
+    ("thanks!", ["q3_sales.csv"], None),
+]

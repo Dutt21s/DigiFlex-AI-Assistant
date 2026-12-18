@@ -49,11 +49,16 @@ class LiveSkillRoutingTest(unittest.TestCase):
 
     def test_labelled_cases(self):
         from langchain_core.messages import HumanMessage
-        from skill_routing_cases import CASES
+        from skill_routing_cases import ATTACHMENT_CASES, CASES
         results = []
         for message, expected in CASES:
             r = self.router.route([HumanMessage(content=message)], thread_id="live")
             results.append((message, expected, r))
+        for message, files, expected in ATTACHMENT_CASES:  # DFX-105
+            msg = HumanMessage(content=message, additional_kwargs={
+                "attachments": [{"file_id": f"f{i}", "filename": f} for i, f in enumerate(files)]})
+            r = self.router.route([msg], thread_id="live")
+            results.append((f"{message} [attached: {', '.join(files)}]", expected, r))
         correct = [x for x in results if x[2].skill_id == x[1]]
         latencies = sorted(r.latency_ms for _, _, r in results)
         p95 = latencies[min(len(latencies) - 1, int(round(0.95 * len(latencies))) - 1)]

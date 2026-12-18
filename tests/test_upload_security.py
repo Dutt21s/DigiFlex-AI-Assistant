@@ -1176,10 +1176,49 @@ class SkillRoutingTest(unittest.TestCase):
         self.assertEqual((r.skill_id, r.trigger, r.confidence), ("content-writing", "explicit", 1.0))
         self.assertEqual(self.calls, [])
 
-    def test_attachments_go_to_chat_unless_slug(self):
-        self.assertIsNone(self.route("analyse the file", has_attachments=True).skill_id)
-        self.assertEqual(self.route("#data-analysis analyse the file", has_attachments=True).skill_id, "data-analysis")
+    def test_attached_files_are_named_to_the_router(self):
+        """DFX-105: skills read attached files, so attached messages route
+        like any other; the file names help (a .csv means data)."""
+        from langchain_core.messages import HumanMessage
+        msg = HumanMessage(content="analyse the file",
+                           additional_kwargs={"attachments": [{"file_id": "f1", "filename": "q3_sales.csv"}]})
+        self.assertIn("[attached: q3_sales.csv]", skill_routing._transcript([msg]))
+        self.assertEqual(skill_routing.search_query([msg]), "analyse the file q3 sales csv")
+        self.choice = self.pick("data-analysis", reason="a csv to analyse")
+        r = skill_routing.route([msg])
+        self.assertEqual(r.skill_id, "data-analysis")
+        self.assertEqual(self.calls[0][0][0], "data-analysis")  # the search ranks it first too
+        files_only = HumanMessage(content="", additional_kwargs={"attachments": [{"file_id": "f2", "filename": "standup_transcript.txt"}]})
+        self.choice = self.pick("meeting-summarization")
+        self.assertEqual(skill_routing.route([files_only]).skill_id, "meeting-summarization")
+
+    def test_slug_with_attachments_needs_no_model(self):
+        from langchain_core.messages import HumanMessage
+        msg = HumanMessage(content="#data-analysis totals please",
+                           additional_kwargs={"attachments": [{"file_id": "f1", "filename": "sales.csv"}]})
+        self.assertEqual(skill_routing.route([msg]).trigger, "explicit")
         self.assertEqual(self.calls, [])
+
+    def test_follow_up_history_keeps_attachments(self):
+        from langchain_core.messages import AIMessage, HumanMessage
+        files = [{"file_id": "f1", "filename": "sales.csv"}]
+        hist = skill_routing.follow_up_history([HumanMessage(content="totals?", additional_kwargs={"attachments": files}),
+                                                AIMessage(content="Totals: 10"), HumanMessage(content="by region?")])
+        self.assertEqual(hist[0].additional_kwargs["attachments"], files)
+        self.assertEqual(hist[1].content, "Totals: 10")
+
+    def test_skill_node_passes_the_files(self):
+        from langchain_core.messages import HumanMessage
+        files = [{"file_id": "f1", "filename": "sales.csv"}]
+        state = {"messages": [HumanMessage(content="old", additional_kwargs={"attachments": [{"file_id": "f0", "filename": "old.pdf"}]}),
+                              HumanMessage(content="analyse", additional_kwargs={"attachments": files})],
+                 "active_skill_id": "data-analysis", "active_skill_trigger": "intent"}
+        with mock.patch.object(graph_backend.skills_backend, "execute_skill",
+                               return_value={"content": "ok", "skill_name": "Data Analysis"}) as run:
+            graph_backend.skill_execution_node(state, {"configurable": {"thread_id": "t"}})
+        kw = run.call_args.kwargs
+        self.assertEqual(kw["message_attachments"], files)
+        self.assertEqual([f["filename"] for f in kw["attached_files"]], ["old.pdf", "sales.csv"])
 
     def test_follow_up_stays_with_the_previous_skill(self):
         self.choice = self.pick("none", intent="make the AI research report shorter", follow_up=True)
@@ -1199,7 +1238,7 @@ class SkillRoutingTest(unittest.TestCase):
         from langchain_core.language_models.fake_chat_models import GenericFakeChatModel
         from langchain_core.messages import AIMessage, HumanMessage
 
-        def run_skill(skill_id, user_input, thread_id="", history=None):
+        def run_skill(skill_id, user_input, thread_id="", history=None, **files):
             fake = GenericFakeChatModel(messages=iter([AIMessage(content="You're very welcome indeed!")]))
             text = "".join(c.content for c in fake.stream("hi"))  # streams inside the node, like the real model
             return {"content": text, "skill_name": "Content Writing", "success": True, "error": None}
@@ -1307,6 +1346,137 @@ class SkillRoutingTest(unittest.TestCase):
         self.choice = self.pick("none", intent="hello", small_talk=True)
         out = lb.skill_router_node({"messages": [HumanMessage(content="hi")], "last_skill_id": "web-research"})
         self.assertIsNone(out["last_skill_id"])
+
+
+class SkillAttachmentTest(unittest.TestCase):
+    """DFX-105: a skill sees attached files the way chat does: small ones
+    inlined, large ones searchable with retrieve_documents limited to the
+    attached files (granted even if the skill wasn't)."""
+
+    TEXTS = {"sales.csv": "region,total\nNorth,120\nSouth,80", "big.pdf": "word " * 80_000}
+
+    def setUp(self):
+        self.root = tempfile.mkdtemp(prefix="skill-files-", dir=_TMP)
+        os.chdir(self.root)
+        self._saved_db = db.DB_PATH
+        db.DB_PATH = os.path.join(self.root, "chatbot.db")
+        skills.ensure_platform_skills_seeded()
+        self.sent, self.bound, self.searches = [], [], []
+        test = self
+        from langchain_core.messages import AIMessage
+        from langchain_core.runnables import RunnableConfig
+        from langchain_core.tools import tool
+
+        @tool
+        def retrieve_documents(query: str, config: RunnableConfig) -> str:
+            """Search uploaded documents."""
+            from attachments import scoped_files
+            test.searches.append((query, scoped_files(config)))
+            return "North total is 120 (📄 big.pdf)"
+
+        class FakeLLM:
+            def __init__(self):
+                self.calls = 0
+
+            def bind_tools(self, tools, **kw):
+                test.bound.append([t.name for t in tools])
+                outer = self
+
+                class Bound:
+                    def invoke(self, messages):
+                        test.sent.append(list(messages))
+                        outer.calls += 1
+                        if outer.calls == 1 and any("too large" in str(m.content) for m in messages):
+                            return AIMessage(content="", tool_calls=[{"name": "retrieve_documents",
+                                                                      "args": {"query": "north"}, "id": "c1"}])
+                        return AIMessage(content="answer")
+                return Bound()
+
+            def invoke(self, messages):
+                test.sent.append(list(messages))
+                return AIMessage(content="answer")
+
+        for p in (mock.patch.object(skills, "llm", FakeLLM()),
+                  mock.patch.object(skills, "load_attachment_text", side_effect=lambda n: self.TEXTS.get(n)),
+                  mock.patch.dict(skills.AVAILABLE_TOOLS, {"retrieve_documents": retrieve_documents})):
+            p.start()
+            self.addCleanup(p.stop)
+
+    def tearDown(self):
+        db.DB_PATH = self._saved_db
+        os.chdir(_CWD)
+
+    def run_skill(self, skill_id, files):
+        return skills.execute_skill(skill_id, "what are the totals?", "t-files", attached_files=files,
+                                    message_attachments=files)
+
+    def test_a_small_attached_file_is_inlined_for_the_skill(self):
+        out = self.run_skill("content-writing", [{"file_id": "f1", "filename": "sales.csv"}])
+        self.assertEqual(out["content"], "answer")
+        system, human = self.sent[0][0], self.sent[0][-1]
+        self.assertIn("ATTACHED FILES", system.content)
+        self.assertIn("sales.csv", system.content)
+        self.assertIn("--- Attached file: sales.csv ---", human.content)
+        self.assertIn("North,120", human.content)
+        self.assertIn("(📄 sales.csv)", human.content)  # citation tag, as in chat
+        self.assertIn("what are the totals?", human.content)
+
+    def test_a_large_file_is_searched_only_within_the_attachments(self):
+        # content-writing has no tools: retrieve_documents is granted for the files.
+        out = self.run_skill("content-writing", [{"file_id": "f2", "filename": "big.pdf"}])
+        self.assertEqual(self.bound, [["retrieve_documents"]])
+        self.assertNotIn("word word word", self.sent[0][-1].content)  # not inlined
+        self.assertEqual(self.searches, [("north", ["big.pdf"])])     # scoped to the attachment
+        self.assertEqual(out["content"], "answer")
+
+    def test_knowledge_files_stay_in_scope_with_attachments(self):
+        skills.create_skill("Policy Helper", "Answer from the policy handbook.", "HR", "Use the handbook.",
+                            tools=["retrieve_documents"], knowledge_sources=["handbook.pdf"])
+        skills.publish_skill("policy-helper")
+        self.run_skill("policy-helper", [{"file_id": "f2", "filename": "big.pdf"}])
+        self.assertEqual(self.searches[0][1], ["big.pdf", "handbook.pdf"])
+
+    def test_without_attachments_nothing_changes(self):
+        skills.execute_skill("content-writing", "write a post", "t")
+        self.assertEqual(self.bound, [])  # no tools granted
+        self.assertNotIn("ATTACHED FILES", self.sent[0][0].content)
+
+    def test_a_tool_the_user_blocked_is_not_granted(self):
+        import tool_policy_backend
+        with mock.patch.object(tool_policy_backend, "get_policies", return_value={"retrieve_documents": "never"}):
+            self.run_skill("content-writing", [{"file_id": "f2", "filename": "big.pdf"}])
+        self.assertEqual(self.bound, [])
+
+
+class AnalyzeDataEncodingTest(ApiTestBase):
+    """DFX-114: analyze_data reads CSVs that aren't UTF-8 (Excel/Windows
+    exports) instead of failing with a decode error."""
+
+    CSV = "CUSTOMER,COUNTRY,YEAR_ID,SALES\nBerguvsvägen AB,Sweden,2003,100.5\nMartín Co,Spain,2003,50\nCataluña SL,Spain,2004,25\n"
+
+    def analyze(self, name, body):
+        r = self.upload(name, body, "text/csv")
+        self.assertEqual(r.status_code, 200, r.text)
+        return shared.analyze_data.invoke({"filename": name, "operation": "groupby_sum",
+                                           "column": "SALES", "group_by": "YEAR_ID"})
+
+    def test_every_common_encoding_loads(self):
+        cases = {"utf8.csv": self.CSV.encode("utf-8"), "bom.csv": self.CSV.encode("utf-8-sig"),
+                 "excel.csv": self.CSV.encode("cp1252"), "latin.csv": self.CSV.encode("latin-1"),
+                 "dos.csv": self.CSV.encode("cp437")}
+        for name, body in cases.items():
+            body += f"{name},Nowhere,2005,1\n".encode()  # unique content: Space de-duplicates identical files
+            out = self.analyze(name, body)
+            self.assertNotIn("decode", out.lower(), name)
+            self.assertIn("150.5", out, name)  # 2003 total
+            self.assertIn("25", out, name)     # 2004 total
+
+    def test_text_is_decoded_for_utf8_and_windows_files(self):
+        for name, body in {"u.csv": self.CSV.encode("utf-8-sig"), "w.csv": self.CSV.encode("cp1252")}.items():
+            self.upload(name, body, "text/csv")
+            out = shared.analyze_data.invoke({"filename": name, "operation": "value_counts", "column": "CUSTOMER"})
+            self.assertIn("Martín Co", out, name)
+            self.assertIn("Berguvsvägen AB", out, name)
 
 
 class MigrationTest(unittest.TestCase):

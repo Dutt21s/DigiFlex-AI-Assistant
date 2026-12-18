@@ -290,6 +290,21 @@ search_tool = web_search
 _DATA_ANALYSIS_EXTS = {".csv", ".xlsx", ".xls"}
 
 
+# UTF-8 (a BOM is skipped), then Excel's Windows encoding, then Latin-1,
+# which accepts any byte, so a CSV always loads (DFX-114). Numbers are
+# ASCII in all of them; only accented text can differ.
+CSV_ENCODINGS = ("utf-8-sig", "cp1252", "latin-1")
+
+
+def read_csv_any_encoding(path) -> pd.DataFrame:
+    for encoding in CSV_ENCODINGS[:-1]:
+        try:
+            return pd.read_csv(path, encoding=encoding)
+        except UnicodeDecodeError:
+            continue
+    return pd.read_csv(path, encoding=CSV_ENCODINGS[-1])
+
+
 def _read_dataframe(filename: str) -> pd.DataFrame:
     # Look the stored path up in the Space registry — never join a
     # model-chosen name onto UPLOAD_DIR (DFX-11: prompt injection could
@@ -300,7 +315,7 @@ def _read_dataframe(filename: str) -> pd.DataFrame:
         raise FileNotFoundError(f"'{filename}' was not found in Space.")
     ext = Path(filename).suffix.lower()
     if ext == ".csv":
-        return pd.read_csv(path)
+        return read_csv_any_encoding(path)
     if ext in (".xlsx", ".xls"):
         return pd.read_excel(path)
     raise ValueError(f"'{filename}' isn't a CSV or Excel file (analyze_data only supports those).")

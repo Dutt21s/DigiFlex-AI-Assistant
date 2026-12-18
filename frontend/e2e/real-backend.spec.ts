@@ -127,3 +127,17 @@ test("DFX-109: Search chats finds a chat by what was said in it and opens it", a
   await expect(dialog).toBeHidden();
   await expect(page.locator(".chat-message.user").first()).toContainText("Tell me what flamingos eat in the wild");
 });
+
+test("DFX-105: #data-analysis with an attached CSV answers from that CSV", async ({ page }) => {
+  await page.goto("/");
+  await uploadToSpace(page, "resume.txt", "text/plain"); // a decoy in Space the skill must not use
+  await addFiles(page, ["sales.csv"]);
+  await ask(page, "#data-analysis what are the totals by region?");
+  await expect(answer(page)).toContainText("sales.csv begins");
+  await expect(answer(page)).toContainText("North");
+  await expect(answer(page)).not.toContainText("resume.txt");
+  // The answer came from the skill, not plain chat.
+  const log = await (await page.request.get("/api/skills/routing-log?limit=1")).json();
+  expect(log[0].chosen_skill_id).toBe("data-analysis");
+  expect(log[0].trigger).toBe("explicit");
+});
