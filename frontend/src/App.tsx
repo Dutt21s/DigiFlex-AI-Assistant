@@ -455,7 +455,33 @@ function AppInner() {
           onOpenSearch={() => setSearchOpen(true)}
           onOpenSkillLibrary={() => setSkillView("skills")}
           onOpenTools={() => setToolsOpen(true)}
+          onOpenMenu={() => setSidebarOpen(true)}
         />
+        {/* Phones (DFX-108): Home's sidebar is hidden, so its menu button opens
+            the chat screen's navigation drawer. Each item closes it first. */}
+        <Dialog.Root open={mobileSidebar && sidebarOpen} onOpenChange={setSidebarOpen}>
+          <Dialog.Portal>
+            <div className="app-shell home-drawer-host">
+              <Dialog.Overlay className="chat-drawer-overlay" />
+              <Dialog.Content className="chat-drawer" aria-describedby={undefined}>
+                <Dialog.Title className="sr-only">Navigation</Dialog.Title>
+                <Sidebar
+                  open
+                  onCloseMobile={closeSidebarOnMobile}
+                  threads={threads}
+                  activeThreadId={null}
+                  onSelectThread={switchThread}
+                  onNewChat={newChat}
+                  onDeleteThread={deleteThreadHandler}
+                  onOpenSpace={() => { closeSidebarOnMobile(); setSpaceOpen(true); }}
+                  onOpenSearch={() => { closeSidebarOnMobile(); setSearchOpen(true); }}
+                  onOpenSkillLibrary={() => { closeSidebarOnMobile(); setSkillView("skills"); }}
+                  onOpenTools={() => { closeSidebarOnMobile(); setToolsOpen(true); }}
+                />
+              </Dialog.Content>
+            </div>
+          </Dialog.Portal>
+        </Dialog.Root>
         {toolsOpen && <ToolsDialog onClose={() => setToolsOpen(false)} />}
         {spaceOpen && spaceDialog}
         {kgViewerFile && <KgViewerModal filename={kgViewerFile} onClose={() => setKgViewerFile(null)} />}

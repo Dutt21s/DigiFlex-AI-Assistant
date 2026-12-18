@@ -167,11 +167,8 @@ test("Space fits a 360 px screen", async ({ page }) => {
   await mockBackend(page, [doc("a very long file name for the quarterly budget review 2027.xlsx", "2026-12-10T10:00:00Z", { source_thread_id: "t1" })],
     [{ thread_id: "t1", title: "Budget" }]);
   await page.goto("/");
-  // Below 720 px Home has no navigation (logged separately); use the chat menu.
-  await page.getByRole("textbox", { name: "Message" }).fill("hello");
-  await page.keyboard.press("Enter");
-  await page.getByRole("button", { name: "Open menu" }).click();
-  await page.getByRole("button", { name: "Space" }).click();
+  await page.getByRole("button", { name: "Open menu" }).click(); // Home's drawer (DFX-108)
+  await page.getByRole("dialog", { name: "Navigation" }).getByRole("button", { name: "Space", exact: true }).click();
   await expect(page.getByRole("button", { name: /Start new chat with/ })).toBeVisible();
   const overflow = await page.evaluate(() => document.documentElement.scrollWidth - window.innerWidth);
   expect(overflow).toBeLessThanOrEqual(0);
