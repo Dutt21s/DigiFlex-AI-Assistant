@@ -5,7 +5,10 @@ from langchain_core.messages import BaseMessage, HumanMessage, AIMessage, System
 from langgraph.checkpoint.sqlite import SqliteSaver
 from langgraph.graph.message import add_messages
 from datetime import datetime
+import logging
+import re
 import sqlite3
+import threading
 
 from shared_backend import llm, title_llm, search_tool, retrieve_documents, load_attachment_text
 from file_gen_backend import generate_file
@@ -431,6 +434,53 @@ def _backfill_threads() -> None:
 def ensure_threads_backfilled() -> None:
     if not threads_backend.is_backfilled():
         _backfill_threads()
+
+
+def _message_text(content) -> str:
+    """Text of a message's content: a string, or the text parts of a list."""
+    if isinstance(content, str):
+        return content
+    if isinstance(content, list):
+        return " ".join(p.get("text", "") if isinstance(p, dict) else str(p) for p in content)
+    return ""
+
+
+def thread_search_text(thread_id: str) -> str:
+    """What Search chats matches a chat's messages against (DFX-109): the
+    user's messages and the assistant's answers, without thinking blocks,
+    tool calls or tool output."""
+    state = chatbot.get_state({'configurable': {'thread_id': thread_id}})
+    messages = state.values.get('messages', []) if state.values else []
+    parts = []
+    for m in messages:
+        if isinstance(m, (HumanMessage, AIMessage)):
+            text = re.sub(r"<think>.*?</think>", "", _message_text(m.content), flags=re.DOTALL).strip()
+            if text:
+                parts.append(text)
+    return "\n\n".join(parts)
+
+
+def index_thread_for_search(thread_id: str) -> None:
+    """Refresh a chat's row in the search index, after a turn."""
+    threads_backend.index_text(thread_id, thread_search_text(thread_id))
+
+
+_search_backfill_lock = threading.Lock()
+
+
+def ensure_search_indexed() -> None:
+    """Index, once, the chats that had no turn since the index was added."""
+    if not threads_backend.needs_search_backfill():
+        return
+    with _search_backfill_lock:
+        if not threads_backend.needs_search_backfill():
+            return
+        for thread_id in threads_backend.unindexed_threads():
+            try:
+                index_thread_for_search(thread_id)
+            except Exception:  # one unreadable checkpoint must not block search
+                logging.getLogger(__name__).exception("Could not index chat %s for search", thread_id)
+        threads_backend.mark_search_backfilled()
 
 
 def retrieve_all_threads():

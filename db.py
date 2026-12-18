@@ -288,10 +288,22 @@ def _m3_files_under_data(conn) -> None:
                  moved, copied_md, copied_gen, base)
 
 
+def _m4_chat_search_index(conn) -> None:
+    """A full-text index of each chat's messages, for Search chats (DFX-109).
+    One row per chat, joined to `threads` on thread_id so matches are scoped
+    to their owner. The index starts empty: a chat is added after its next
+    turn, and older chats on the first search (see threads_backend)."""
+    _run(conn, """
+        CREATE VIRTUAL TABLE IF NOT EXISTS thread_search
+            USING fts5(thread_id UNINDEXED, body, tokenize = 'unicode61 remove_diacritics 2');
+    """)
+
+
 MIGRATIONS: list[tuple[int, str, Callable]] = [
     (1, "base tables", _m1_base_tables),
     (2, "scope by user and workspace", _m2_scope_by_user_and_workspace),
     (3, "files under data/{workspace}/{user}", _m3_files_under_data),
+    (4, "chat search index", _m4_chat_search_index),
 ]
 
 

@@ -99,3 +99,31 @@ test("every fixture type is read: PDF, DOCX, XLSX, CSV and an image (OCR)", asyn
   await expect(a).toContainText("Registration"); // read from the image by OCR
   await expect(a).toContainText("7731"); // (OCR may read the 0 in "MH02" as an O)
 });
+
+test("DFX-109: Search chats finds a chat by what was said in it and opens it", async ({ page }) => {
+  await page.goto("/");
+  await box(page).fill("Tell me what flamingos eat in the wild");
+  await page.getByRole("button", { name: "Send message" }).click();
+  await expect(answer(page)).toContainText("No attached files reached the model", { timeout: 30_000 });
+
+  await page.goto("/"); // back to Home, a fresh page
+  await page.keyboard.press("ControlOrMeta+k");
+  const dialog = page.getByRole("dialog", { name: "Search chats" });
+  await expect(dialog).toBeVisible();
+
+  const input = dialog.getByRole("textbox", { name: "Search titles and messages" });
+  await input.fill("zzqx-nothing-matches");
+  await input.press("Enter");
+  await expect(dialog.getByRole("status")).toHaveText("No matching chats. Try another word or phrase.");
+
+  await input.fill("FLAMINGO"); // any case; a word prefix is enough
+  await input.press("Enter");
+  await expect(dialog.getByRole("status")).toHaveText("1 conversation on this page");
+  const result = dialog.locator(".chat-search-result");
+  await expect(result).toContainText("flamingos eat in the wild");
+  await expect(result).toContainText(/Matched (title|message)/);
+
+  await result.click();
+  await expect(dialog).toBeHidden();
+  await expect(page.locator(".chat-message.user").first()).toContainText("Tell me what flamingos eat in the wild");
+});

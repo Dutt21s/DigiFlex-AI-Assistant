@@ -15,6 +15,7 @@ Chats that existed before this table are copied in once, from the
 checkpoints, as the default user's; a flag in `threads_meta` stops that
 scan from running again.
 """
+import re
 import threading
 from datetime import datetime, timezone
 from typing import Iterable, Optional
@@ -87,7 +88,9 @@ def set_title(thread_id: str, title: str) -> None:
 def delete(thread_id: str) -> None:
     with _lock:
         conn = db.connect()
-        conn.execute(f"DELETE FROM threads WHERE thread_id = ? AND {OWNER}", (thread_id, *_owner()))
+        cur = conn.execute(f"DELETE FROM threads WHERE thread_id = ? AND {OWNER}", (thread_id, *_owner()))
+        if cur.rowcount:
+            conn.execute("DELETE FROM thread_search WHERE thread_id = ?", (thread_id,))
         conn.commit()
         conn.close()
 
@@ -128,3 +131,116 @@ def backfill(entries: Iterable[tuple[str, Optional[str], str]]) -> int:
         conn.commit()
         conn.close()
     return added
+
+
+# ---- Search chats (DFX-109) ----
+#
+# Titles are in `threads`; message text is in `thread_search`, an FTS5 index
+# with one row per chat, rewritten after each turn (index_text). Chats that
+# had no turn since the index was added are filled in once, on the first
+# search (needs_search_backfill / mark_search_backfilled).
+
+SEARCH_PAGE = 50
+_TOKEN = re.compile(r"\w+", re.UNICODE)
+
+
+def index_text(thread_id: str, body: str) -> None:
+    """Replace a chat's message text in the search index."""
+    if not thread_id:
+        return
+    with _lock:
+        conn = db.connect()
+        conn.execute("DELETE FROM thread_search WHERE thread_id = ?", (thread_id,))
+        if body.strip():
+            conn.execute("INSERT INTO thread_search (thread_id, body) VALUES (?, ?)", (thread_id, body))
+        conn.commit()
+        conn.close()
+
+
+def needs_search_backfill() -> bool:
+    conn = db.connect()
+    row = conn.execute("SELECT value FROM threads_meta WHERE key = 'search_backfilled'").fetchone()
+    conn.close()
+    return not row
+
+
+def unindexed_threads() -> list[str]:
+    """Every chat (all users) that has no row in the search index."""
+    conn = db.connect()
+    rows = conn.execute(
+        "SELECT thread_id FROM threads WHERE thread_id NOT IN (SELECT thread_id FROM thread_search)"
+    ).fetchall()
+    conn.close()
+    return [r[0] for r in rows]
+
+
+def mark_search_backfilled() -> None:
+    with _lock:
+        conn = db.connect()
+        conn.execute("INSERT OR REPLACE INTO threads_meta (key, value) VALUES ('search_backfilled', ?)", (_now(),))
+        conn.commit()
+        conn.close()
+
+
+def _fts_query(text: str) -> Optional[str]:
+    """Each word as a quoted FTS5 term, all required; the last one also
+    matches as a prefix ("deploy" finds "deployment"). None if no words."""
+    words = _TOKEN.findall(text)[:20]
+    if not words:
+        return None
+    terms = ['"' + w.replace('"', '""') + '"' for w in words]
+    terms[-1] += "*"
+    return " AND ".join(terms)
+
+
+def _like_pattern(text: str) -> str:
+    escaped = text.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
+    return f"%{escaped}%"
+
+
+def search(text: str, offset: int = 0, limit: int = SEARCH_PAGE) -> dict:
+    """The current user's chats whose title or messages contain `text`.
+    Title matches come first, then message matches; each group newest first.
+    Returns {"results": [{thread_id, title, snippet, match_type}], "hasMore"}."""
+    text = text.strip()
+    if not text:
+        return {"results": [], "hasMore": False}
+    offset = max(0, offset)
+    fts = _fts_query(text) or '""'  # '""' matches nothing
+    like = _like_pattern(text)
+    conn = db.connect()
+    # The FTS hits are found once (materialised), then scoped to the user by
+    # the join to threads. Only ids are carried until the page is known.
+    rows = conn.execute(
+        f"""
+        WITH hits AS MATERIALIZED (SELECT thread_id FROM thread_search WHERE thread_search MATCH ?)
+        SELECT t.thread_id, t.title, t.title LIKE ? ESCAPE '\\' AS title_hit
+        FROM threads t
+        WHERE t.workspace_id = ? AND t.user_id = ?
+          AND (t.title LIKE ? ESCAPE '\\' OR t.thread_id IN (SELECT thread_id FROM hits))
+        ORDER BY title_hit DESC, t.updated_at DESC
+        LIMIT ? OFFSET ?
+        """,
+        (fts, like, *_owner(), like, limit + 1, offset),
+    ).fetchall()
+    page = rows[:limit]
+    snippets = {}
+    if page:
+        marks = ",".join("?" * len(page))
+        snippets = dict(conn.execute(
+            f"SELECT thread_id, snippet(thread_search, 1, '', '', '…', 24) FROM thread_search "
+            f"WHERE thread_search MATCH ? AND thread_id IN ({marks})",
+            (fts, *(r[0] for r in page)),
+        ).fetchall())
+    conn.close()
+    results = []
+    for thread_id, title, title_hit in page:
+        title = title or DEFAULT_TITLE
+        snippet = " ".join((snippets.get(thread_id) or "").split())
+        results.append({
+            "thread_id": thread_id,
+            "title": title,
+            "snippet": snippet or title,
+            "match_type": "title" if title_hit else "message",
+        })
+    return {"results": results, "hasMore": len(rows) > limit}
