@@ -1199,10 +1199,10 @@ class SkillRoutingTest(unittest.TestCase):
         self.assertEqual(skill_routing.route([msg]).trigger, "explicit")
         self.assertEqual(self.calls, [])
 
-    def test_follow_up_history_keeps_attachments(self):
+    def test_conversation_history_keeps_attachments(self):
         from langchain_core.messages import AIMessage, HumanMessage
         files = [{"file_id": "f1", "filename": "sales.csv"}]
-        hist = skill_routing.follow_up_history([HumanMessage(content="totals?", additional_kwargs={"attachments": files}),
+        hist = skill_routing.conversation_history([HumanMessage(content="totals?", additional_kwargs={"attachments": files}),
                                                 AIMessage(content="Totals: 10"), HumanMessage(content="by region?")])
         self.assertEqual(hist[0].additional_kwargs["attachments"], files)
         self.assertEqual(hist[1].content, "Totals: 10")
@@ -1477,6 +1477,137 @@ class AnalyzeDataEncodingTest(ApiTestBase):
             out = shared.analyze_data.invoke({"filename": name, "operation": "value_counts", "column": "CUSTOMER"})
             self.assertIn("Martín Co", out, name)
             self.assertIn("Berguvsvägen AB", out, name)
+
+
+class SkillContextAndFilesTest(unittest.TestCase):
+    """DFX-26: every skill run sees the conversation (trimmed like chat), and
+    a skill granted File creation can return a generated file, but only if
+    the user lets that tool run without asking."""
+
+    def setUp(self):
+        self.root = tempfile.mkdtemp(prefix="skill-ctx-", dir=_TMP)
+        os.chdir(self.root)
+        self._saved_db = db.DB_PATH
+        db.DB_PATH = os.path.join(self.root, "chatbot.db")
+        os.makedirs(GENERATED_DIR, exist_ok=True)
+        skills.ensure_platform_skills_seeded()
+        self.sent, self.bound = [], []
+        self.script = []  # what the bound model returns, call by call
+        test = self
+        from langchain_core.messages import AIMessage, ToolMessage
+
+        class FakeLLM:
+            model_name = "fake"
+
+            def bind_tools(self, tools, **kw):
+                test.bound.append([t.name for t in tools])
+
+                class Bound:
+                    def invoke(self, messages):
+                        test.sent.append(list(messages))
+                        if test.script:
+                            return test.script.pop(0)
+                        tool_out = [m.content for m in messages if isinstance(m, ToolMessage)]
+                        return AIMessage(content="Done. " + " ".join(tool_out))
+                return Bound()
+
+            def invoke(self, messages):
+                test.sent.append(list(messages))
+                return AIMessage(content="answer")
+
+        p = mock.patch.object(skills, "llm", FakeLLM())
+        p.start()
+        self.addCleanup(p.stop)
+
+    def tearDown(self):
+        db.DB_PATH = self._saved_db
+        os.chdir(_CWD)
+
+    def file_skill(self):
+        skills.create_skill("Report Writer", "Write reports as files.", "Writing", "Write the report as a file.",
+                            tools=["generate_file"])
+        skills.publish_skill("report-writer")
+        return "report-writer"
+
+    # ---- conversation ----
+
+    def test_a_first_skill_turn_sees_earlier_turns(self):
+        from langchain_core.messages import AIMessage, HumanMessage
+        history = [HumanMessage(content="Our Q3 marketing budget is 4.2M rupees."), AIMessage(content="Noted.")]
+        skills.execute_skill("content-writing", "Write a memo using that budget.", "t", history=history)
+        texts = [m.content for m in self.sent[0]]
+        self.assertIn("Our Q3 marketing budget is 4.2M rupees.", texts)
+        self.assertEqual(texts[-1], "Write a memo using that budget.")
+
+    def test_long_chats_are_trimmed_to_the_budget(self):
+        from langchain_core.messages import AIMessage, HumanMessage
+        import context_backend
+        history = []
+        for i in range(120):
+            history += [HumanMessage(content=f"question {i} " + "word " * 150), AIMessage(content=f"answer {i} " + "word " * 150)]
+        with mock.patch.dict(os.environ, {"CONTEXT_HISTORY_MAX_TOKENS": "3000"}):
+            skills.execute_skill("content-writing", "and now?", "t", history=history)
+        sent = self.sent[0]
+        self.assertLessEqual(context_backend.count_tokens(sent), 3200)
+        self.assertEqual(sent[-1].content, "and now?")              # the latest message is always kept
+        self.assertIsInstance(sent[1], HumanMessage)                # history starts on a user turn
+        self.assertNotIn("question 0 ", " ".join(m.content for m in sent))  # oldest turns dropped
+        self.assertIn("answer 119", " ".join(m.content for m in sent))      # newest kept
+
+    def test_the_graph_passes_the_conversation_on_every_skill_run(self):
+        from langchain_core.messages import AIMessage, HumanMessage
+        msgs = [HumanMessage(content="budget is 4.2M"), AIMessage(content="", tool_calls=[{"name": "web_search", "args": {}, "id": "x"}]),
+                AIMessage(content="Noted."), HumanMessage(content="write a memo")]
+        with mock.patch.object(graph_backend.skills_backend, "execute_skill",
+                               return_value={"content": "memo", "skill_name": "Content Writing"}) as run:
+            graph_backend.skill_execution_node({"messages": msgs, "active_skill_id": "content-writing",
+                                                "active_skill_trigger": "intent"}, {"configurable": {"thread_id": "t"}})
+        self.assertEqual([m.content for m in run.call_args.kwargs["history"]], ["budget is 4.2M", "Noted."])
+
+    # ---- files ----
+
+    def test_a_skill_with_file_creation_returns_a_generated_file(self):
+        import re
+        import tool_policy_backend
+        from langchain_core.messages import AIMessage
+        skill_id = self.file_skill()
+        tool_policy_backend.set_policy("generate_file", "auto")
+        self.script = [AIMessage(content="", tool_calls=[{"name": "generate_file", "id": "g1", "args": {
+            "file_type": "txt", "filename": "q3_report", "content": "# Q3 report\nAll good."}}])]
+        out = skills.execute_skill(skill_id, "write the Q3 report as a file", "t-files")
+        self.assertEqual(self.bound, [["generate_file"]])
+        link = re.search(r"\((/api/generated/([^)]+))\)", out["content"])
+        self.assertIsNotNone(link, out["content"])
+        self.assertTrue(os.path.isfile(os.path.join(GENERATED_DIR, link.group(2))))
+        decisions = tool_policy_backend.list_decisions(thread_id="t-files")
+        self.assertEqual([(d["tool_name"], d["decision"]) for d in decisions], [("generate_file", "auto")])
+
+    def test_file_creation_on_ask_first_is_withheld_and_explained(self):
+        skill_id = self.file_skill()  # generate_file is a write tool: "Ask first" by default
+        skills.execute_skill(skill_id, "write the report as a file", "t")
+        self.assertEqual(self.bound, [])  # no tools: answered without any
+        system = self.sent[0][0].content
+        self.assertIn("need the user's approval", system)
+        self.assertIn("generate_file", system)
+        self.assertEqual(os.listdir(GENERATED_DIR), [])
+
+    def test_skills_without_the_permission_cant_create_files(self):
+        import tool_policy_backend
+        tool_policy_backend.set_policy("generate_file", "auto")
+        skills.execute_skill("content-writing", "write it as a file", "t")
+        self.assertEqual(self.bound, [])
+        self.assertNotIn("generate_file", self.sent[0][0].content)
+
+    def test_an_ask_first_read_tool_no_longer_runs_unapproved_in_a_skill(self):
+        import tool_policy_backend
+        tool_policy_backend.set_policy("web_search", "ask")
+        skills.execute_skill("web-research", "research EV charging", "t")
+        self.assertEqual(self.bound, [])
+        self.assertIn("web_search", self.sent[0][0].content)
+        tool_policy_backend.set_policy("web_search", "auto")
+        self.sent.clear()
+        skills.execute_skill("web-research", "research EV charging", "t")
+        self.assertEqual(self.bound, [["web_search"]])
 
 
 class MigrationTest(unittest.TestCase):

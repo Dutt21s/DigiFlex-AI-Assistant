@@ -30,11 +30,13 @@ const TOOL_MAP: Record<string, string> = {
   "Document retrieval": "retrieve_documents",
   "Web search": "web_search",
   "File analysis": "analyze_data",
+  "File creation": "generate_file",
 };
 const TOOL_DISPLAY: Record<string, string> = {
   retrieve_documents: "Document retrieval",
   web_search: "Web search",
   analyze_data: "File analysis",
+  generate_file: "File creation",
 };
 
 export default function SkillsWorkspace({
@@ -678,7 +680,7 @@ function Builder({ onNavigate }: { onNavigate: (path: string) => void }) {
               {step === 2 && (
                 <>
                   <p className="skill-inline-note">Capability options map to your backend tools.</p>
-                  {["Document retrieval", "Web search", "File analysis"].map((t) => (
+                  {["Document retrieval", "Web search", "File analysis", "File creation"].map((t) => (
                     <label className="skill-capability" key={t}>
                       <input type="checkbox" checked={draft.tools.includes(t)}
                         onChange={(e) => update("tools", e.target.checked ? [...draft.tools, t] : draft.tools.filter((x) => x !== t))} />
@@ -686,6 +688,7 @@ function Builder({ onNavigate }: { onNavigate: (path: string) => void }) {
                         <strong>{t}</strong>
                         <small>{t === "Web search" ? "Find current information and sources."
                           : t === "File analysis" ? "Work with CSV and Excel data."
+                          : t === "File creation" ? "Create PDF, Word, Excel, PowerPoint and other files. Runs only if File creation is set to Always allow in Tools & permissions."
                           : "Read relevant information from workspace files."}</small>
                       </div>
                     </label>

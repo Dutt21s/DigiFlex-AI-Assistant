@@ -150,7 +150,8 @@ def skill_execution_node(state: ChatState, config):
     skill_id = state["active_skill_id"]
     thread_id = config.get("configurable", {}).get("thread_id", "")
 
-    history = skill_routing.follow_up_history(state["messages"]) if state.get("active_skill_trigger") == "follow_up" else None
+    # Every skill run sees the conversation so far (DFX-26).
+    history = skill_routing.conversation_history(state["messages"])
     # Skills read attached files like chat does (DFX-105).
     result = skills_backend.execute_skill(
         skill_id, last_human.content if last_human else "", thread_id, history=history,
