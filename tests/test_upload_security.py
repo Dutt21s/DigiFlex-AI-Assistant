@@ -1448,6 +1448,37 @@ class SkillAttachmentTest(unittest.TestCase):
         self.assertEqual(self.bound, [])
 
 
+class AnalyzeDataEncodingTest(ApiTestBase):
+    """DFX-114: analyze_data reads CSVs that aren't UTF-8 (Excel/Windows
+    exports) instead of failing with a decode error."""
+
+    CSV = "CUSTOMER,COUNTRY,YEAR_ID,SALES\nBerguvsvägen AB,Sweden,2003,100.5\nMartín Co,Spain,2003,50\nCataluña SL,Spain,2004,25\n"
+
+    def analyze(self, name, body):
+        r = self.upload(name, body, "text/csv")
+        self.assertEqual(r.status_code, 200, r.text)
+        return shared.analyze_data.invoke({"filename": name, "operation": "groupby_sum",
+                                           "column": "SALES", "group_by": "YEAR_ID"})
+
+    def test_every_common_encoding_loads(self):
+        cases = {"utf8.csv": self.CSV.encode("utf-8"), "bom.csv": self.CSV.encode("utf-8-sig"),
+                 "excel.csv": self.CSV.encode("cp1252"), "latin.csv": self.CSV.encode("latin-1"),
+                 "dos.csv": self.CSV.encode("cp437")}
+        for name, body in cases.items():
+            body += f"{name},Nowhere,2005,1\n".encode()  # unique content: Space de-duplicates identical files
+            out = self.analyze(name, body)
+            self.assertNotIn("decode", out.lower(), name)
+            self.assertIn("150.5", out, name)  # 2003 total
+            self.assertIn("25", out, name)     # 2004 total
+
+    def test_text_is_decoded_for_utf8_and_windows_files(self):
+        for name, body in {"u.csv": self.CSV.encode("utf-8-sig"), "w.csv": self.CSV.encode("cp1252")}.items():
+            self.upload(name, body, "text/csv")
+            out = shared.analyze_data.invoke({"filename": name, "operation": "value_counts", "column": "CUSTOMER"})
+            self.assertIn("Martín Co", out, name)
+            self.assertIn("Berguvsvägen AB", out, name)
+
+
 class MigrationTest(unittest.TestCase):
     """DFX-15: versioned migrations run by themselves and keep existing data."""
 
