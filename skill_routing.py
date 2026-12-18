@@ -45,7 +45,6 @@ log = logging.getLogger(__name__)
 
 TOP_K = 5
 RECENT_TURNS = 6            # messages the intent step sees
-FOLLOW_UP_HISTORY = 4       # messages a follow-up skill run gets
 MAX_MESSAGE_CHARS = 1500    # of each message shown to the routing model
 
 
@@ -212,12 +211,14 @@ def _fallback(text: str, why: str) -> Route:
     return Route(None, "none", None, reason=f"{why}; no close skill")
 
 
-def follow_up_history(messages: list[BaseMessage]) -> list[BaseMessage]:
-    """The recent turns a follow-up skill run sees (not the latest message).
-    A user message keeps its attachments, so the skill sees those files too."""
+def conversation_history(messages: list[BaseMessage]) -> list[BaseMessage]:
+    """The earlier turns a skill run sees (not the latest message): user
+    messages with their attachments and the assistant's answers, without
+    tool calls or tool results. execute_skill trims them to the model's
+    budget like chat (DFX-26; follow-ups only before, DFX-41)."""
     earlier = messages[:-1] if messages and isinstance(messages[-1], HumanMessage) else messages
     out = []
-    for m in earlier[-FOLLOW_UP_HISTORY:]:
+    for m in earlier:
         text = _text(m.content).strip()
         files = attachments.attachments_of(m)
         if isinstance(m, HumanMessage) and (text or files):

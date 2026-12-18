@@ -146,6 +146,17 @@ def allowed_tools(tools: list) -> list:
     return [t for t in tools if policies.get(t.name, default_policy(t.name)) != "never"]
 
 
+def auto_tools(tools: list) -> tuple[list, list]:
+    """(tools that may run without asking, the names of the rest). For runs
+    that can't pause for approval, such as a skill's tool loop (DFX-26):
+    `ask` tools would otherwise run unapproved there."""
+    policies = get_policies()
+    ok, held = [], []
+    for t in tools:
+        (ok if policies.get(t.name, default_policy(t.name)) == "auto" else held).append(t)
+    return ok, [t.name for t in held]
+
+
 def record_decision(
     tool_name: str,
     decision: str,

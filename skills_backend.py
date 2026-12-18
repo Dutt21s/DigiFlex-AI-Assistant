@@ -37,7 +37,9 @@ from langchain_core.messages import AIMessage, HumanMessage, SystemMessage, Tool
 
 from shared_backend import llm, embeddings, search_tool, retrieve_documents, analyze_data, load_attachment_text
 import attachments
+import context_backend
 import tool_policy_backend
+from file_gen_backend import generate_file
 import db
 import request_context
 
@@ -65,6 +67,7 @@ AVAILABLE_TOOLS = {
     "web_search": search_tool,
     "retrieve_documents": retrieve_documents,
     "analyze_data": analyze_data,
+    "generate_file": generate_file,  # DFX-26; a write tool, so only if "Always allow"
 }
 
 MAX_SKILL_STEPS = 6
@@ -728,9 +731,10 @@ def execute_skill(skill_id: str, user_input: str, thread_id: str = "",
         attached_files = attached_files or []
         if attached_files and "retrieve_documents" not in tool_names:
             tool_names.append("retrieve_documents")  # limited to the attached files below
-        # Tools the user set to `never` (Tools & permissions) are withheld
-        # from skills too, even if the skill was granted them.
-        bound_tools = tool_policy_backend.allowed_tools(
+        # A skill's tool loop can't pause for approval, so it only gets tools
+        # the user lets run without asking (Tools & permissions): `ask` and
+        # `never` tools are withheld even if the skill was granted them (DFX-26).
+        bound_tools, held_tools = tool_policy_backend.auto_tools(
             [AVAILABLE_TOOLS[t] for t in tool_names if t in AVAILABLE_TOOLS]
         )
         tool_map = {t.name: t for t in bound_tools}
@@ -741,18 +745,30 @@ def execute_skill(skill_id: str, user_input: str, thread_id: str = "",
                 "\n\nYou have access to these specific uploaded files via "
                 f"retrieve_documents: {', '.join(knowledge_sources)}."
             )
+        if held_tools:
+            system_text += (
+                "\n\nThese tools need the user's approval and can't be used here: "
+                f"{', '.join(held_tools)}. Don't call them. Give the result directly in your answer "
+                "instead (for a file, its full content), and mention that the user can allow the tool "
+                "under Tools & permissions."
+            )
         # With attachments, retrieve_documents searches only them (plus the
         # skill's own knowledge files), never the rest of Space, as in chat.
         scope = [f["filename"] for f in attached_files] + [k for k in knowledge_sources if k not in
                                                           {f["filename"] for f in attached_files}]
         tool_config = {"configurable": {attachments.SCOPE_KEY: scope}} if attached_files else None
 
-        # A follow-up ("make it shorter") gets the recent turns it refers to (DFX-41);
+        # The conversation so far, trimmed to the same budget as chat (DFX-26);
         # files attached to any of these messages are expanded like chat's (DFX-105).
         latest = HumanMessage(content=user_input,
                               additional_kwargs={"attachments": message_attachments} if message_attachments else {})
-        messages = [SystemMessage(content=system_text),
-                    *attachments.expand_messages([*(history or []), latest], load_attachment_text)]
+        system = SystemMessage(content=system_text)
+        conversation = context_backend.build_model_input(
+            attachments.expand_messages([*(history or []), latest], load_attachment_text),
+            max_tokens=context_backend.history_max_tokens(getattr(llm, "model_name", None)),
+            reserved_tokens=context_backend.count_tokens([system]),
+        )
+        messages = [system, *conversation]
 
         if bound_tools:
             llm_with_tools = llm.bind_tools(bound_tools)
@@ -766,6 +782,10 @@ def execute_skill(skill_id: str, user_input: str, thread_id: str = "",
                     if tool_fn is None:
                         result_text = f"Unauthorized tool requested: {tool_call['name']}"
                     else:
+                        # Audit trail, as for chat's tool calls (DFX-26).
+                        tool_policy_backend.record_decision(
+                            tool_call["name"], "auto", "auto", thread_id=thread_id,
+                            tool_call_id=tool_call.get("id", ""), args=tool_call.get("args"))
                         try:
                             result_text = str(tool_fn.invoke(tool_call["args"], tool_config))
                         except Exception as e:
