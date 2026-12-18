@@ -11,6 +11,7 @@ their logic. Run with:
 The React frontend (Vite dev server on :5173) talks to this over CORS.
 """
 import json
+import logging
 import os
 import queue
 import re
@@ -18,7 +19,7 @@ import threading
 from pathlib import Path
 from typing import Any, Optional
 
-from fastapi import FastAPI, File, HTTPException, Request, UploadFile
+from fastapi import FastAPI, File, HTTPException, Query, Request, UploadFile
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse, HTMLResponse, JSONResponse, Response, StreamingResponse
 from fastapi.staticfiles import StaticFiles
@@ -26,7 +27,8 @@ from langchain_core.messages import AIMessage, HumanMessage, ToolMessage
 from langgraph.types import Command
 from pydantic import BaseModel, ValidationError
 
-from langgraph_backend import chatbot, delete_thread, ensure_threads_backfilled, maybe_generate_title, retrieve_all_threads
+from langgraph_backend import (chatbot, delete_thread, ensure_search_indexed, ensure_threads_backfilled,
+                               index_thread_for_search, maybe_generate_title, retrieve_all_threads)
 from documents_backend import (
     audit_stored_paths,
     clear_all_documents,
@@ -55,6 +57,8 @@ import request_context
 import file_preview_backend as file_preview
 import tool_policy_backend
 import storage
+
+log = logging.getLogger(__name__)
 
 app = FastAPI(title="DigiFlex-AI Assistant API")
 
@@ -223,6 +227,13 @@ def _stream_graph_events(graph_input, thread_id: str):
 
     except Exception as e:
         yield _sse("error", message=str(e))
+    finally:
+        # Keep Search chats current (DFX-109), also after an error, an
+        # approval pause or a client disconnect: whatever was saved is found.
+        try:
+            index_thread_for_search(thread_id)
+        except Exception:
+            log.exception("Could not update the search index for chat %s", thread_id)
 
 
 # ========== Chat ==========
@@ -330,6 +341,15 @@ def _require_thread(thread_id: str) -> None:
 @app.get("/api/threads")
 def threads_list():
     return retrieve_all_threads()
+
+
+@app.get("/api/threads/search")
+def threads_search(q: str = Query("", max_length=200), offset: int = Query(0, ge=0, le=100_000)):
+    """Search chats (DFX-109): the current user's chats whose title or
+    messages contain the words in `q`, 50 a page."""
+    ensure_threads_backfilled()
+    ensure_search_indexed()
+    return threads_backend.search(q, offset)
 
 
 @app.delete("/api/threads/{thread_id}")

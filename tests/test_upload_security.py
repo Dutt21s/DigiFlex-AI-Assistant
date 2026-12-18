@@ -822,6 +822,142 @@ class ThreadsListTest(ApiTestBase):
 
 
 
+class ChatSearchTest(ApiTestBase):
+    """DFX-109: Search chats finds a chat by its title or its messages."""
+
+    def setUp(self):
+        super().setUp()
+        import uuid
+        import threads_backend
+        self.tb = threads_backend
+        self.tb.backfill([])
+        # The checkpointer's database is shared by every test: unique ids.
+        self.prefix = uuid.uuid4().hex[:8]
+
+    def tid(self, name):
+        return f"{self.prefix}-{name}"
+
+    def say(self, name, human, ai="", headers=None, index=True):
+        """A chat with one exchange, as after a real turn."""
+        from langchain_core.messages import AIMessage, HumanMessage
+        tid = self.tid(name)
+        with mock.patch.object(api, "_stream_graph_events", lambda graph_input, t: iter(())):
+            r = self.client.post("/api/chat/stream", headers=headers or {}, json={"thread_id": tid, "message": human})
+        self.assertEqual(r.status_code, 200, r.text)
+        messages = [HumanMessage(content=human)] + ([AIMessage(content=ai)] if ai else [])
+        api.chatbot.update_state({"configurable": {"thread_id": tid}}, {"messages": messages})
+        if index:
+            api.index_thread_for_search(tid)  # what a finished turn does
+        return tid
+
+    def search(self, q, offset=0, headers=None):
+        r = self.client.get("/api/threads/search", params={"q": q, "offset": offset}, headers=headers or {})
+        self.assertEqual(r.status_code, 200, r.text)
+        return r.json()
+
+    def test_finds_by_title_and_by_message_with_snippet(self):
+        a = self.say("a", "Plan the budget review")
+        b = self.say("b", "hello", "The quarterly budget is due on Friday, after the audit.")
+        self.say("c", "Unrelated chat", "nothing to see")
+        data = self.search("budget")
+        self.assertFalse(data["hasMore"])
+        self.assertEqual([r["thread_id"] for r in data["results"]], [a, b])  # title matches first
+        self.assertEqual(data["results"][0]["match_type"], "title")
+        self.assertEqual(data["results"][1]["match_type"], "message")
+        self.assertIn("quarterly budget is due", data["results"][1]["snippet"])
+        self.assertEqual(set(data["results"][1]), {"thread_id", "title", "snippet", "match_type"})
+
+    def test_matches_word_prefixes_case_and_accents_and_all_words(self):
+        t = self.say("x", "hi", "We met at the Café to discuss Deployment plans.")
+        self.assertEqual([r["thread_id"] for r in self.search("cafe")["results"]], [t])
+        self.assertEqual([r["thread_id"] for r in self.search("deploy")["results"]], [t])
+        self.assertEqual([r["thread_id"] for r in self.search("café deployment")["results"]], [t])
+        self.assertEqual(self.search("café rocket")["results"], [])  # every word must match
+
+    def test_odd_input_is_safe(self):
+        self.say("x", "hi", "100% done_now")
+        for q in ['"', '*', 'NEAR(', ') OR (', '%', '_', "'; DROP TABLE threads; --", "   "]:
+            self.assertIsInstance(self.search(q)["results"], list)
+        self.assertEqual(self.search("%")["results"], [])  # % is literal, not a wildcard
+        self.assertEqual(self.client.get("/api/threads/search", params={"q": "x" * 201}).status_code, 422)
+        self.assertEqual(self.client.get("/api/threads", params={}).status_code, 200)
+
+    def test_pages_of_fifty(self):
+        self.tb.backfill((self.tid(f"r{i}"), f"Report {i}", f"2026-01-01T00:{i // 60:02d}:{i % 60:02d}+00:00")
+                         for i in range(120))
+        first = self.search("report")
+        self.assertEqual(len(first["results"]), 50)
+        self.assertTrue(first["hasMore"])
+        self.assertEqual(first["results"][0]["title"], "Report 119")  # newest first
+        second = self.search("report", offset=50)
+        self.assertEqual(second["results"][0]["title"], "Report 69")
+        last = self.search("report", offset=100)
+        self.assertEqual(len(last["results"]), 20)
+        self.assertFalse(last["hasMore"])
+
+    def test_only_the_current_users_chats(self):
+        trust = mock.patch.dict(os.environ, {"DFX_TRUST_CONTEXT_HEADERS": "1"})
+        trust.start()
+        self.addCleanup(trust.stop)
+        alice = {"X-User-Id": "alice", "X-Workspace-Id": "acme"}
+        bob = {"X-User-Id": "bob", "X-Workspace-Id": "acme"}
+        a = self.say("alice", "alice secret roadmap", "the roadmap launches in March", headers=alice)
+        self.assertEqual([r["thread_id"] for r in self.search("roadmap", headers=alice)["results"]], [a])
+        self.assertEqual(self.search("roadmap", headers=bob)["results"], [])
+        self.assertEqual(self.search("march", headers=bob)["results"], [])
+
+    def test_chats_from_before_the_index_are_added_on_first_search(self):
+        old = self.say("old", "hi", "an answer about penguins", index=False)
+        self.assertEqual([r["thread_id"] for r in self.search("penguins")["results"]], [old])
+        self.assertFalse(self.tb.needs_search_backfill())
+        with mock.patch.object(self.tb, "unindexed_threads", side_effect=AssertionError("scanned again")):
+            self.search("penguins")  # no second scan
+
+    def test_a_turn_updates_the_index(self):
+        from langchain_core.messages import AIMessage, HumanMessage
+        tid = self.say("t", "first question")
+        api.chatbot.update_state({"configurable": {"thread_id": tid}},
+                                 {"messages": [HumanMessage(content="what about zebras?"), AIMessage(content="Zebras are striped.")]})
+        self.assertEqual(self.search("zebras")["results"], [])  # not indexed until the turn ends
+        with mock.patch.object(api.chatbot, "stream", return_value=iter(())), \
+                mock.patch.object(api, "maybe_generate_title", return_value=None):
+            list(api._stream_graph_events({"messages": []}, tid))
+        self.assertEqual([r["thread_id"] for r in self.search("zebras")["results"]], [tid])
+
+    def test_the_index_updates_even_when_a_turn_fails(self):
+        from langchain_core.messages import HumanMessage
+        tid = self.say("f", "start")
+        api.chatbot.update_state({"configurable": {"thread_id": tid}}, {"messages": [HumanMessage(content="giraffes?")]})
+        with mock.patch.object(api.chatbot, "stream", side_effect=RuntimeError("model down")):
+            events = "".join(api._stream_graph_events({"messages": []}, tid))
+        self.assertIn("model down", events)
+        self.assertEqual([r["thread_id"] for r in self.search("giraffes")["results"]], [tid])
+
+    def test_deleted_chats_leave_the_index(self):
+        tid = self.say("d", "hi", "talk about volcanoes")
+        self.assertEqual(self.client.delete(f"/api/threads/{tid}").status_code, 200)
+        self.assertEqual(self.search("volcanoes")["results"], [])
+        conn = sqlite3.connect(db.DB_PATH)
+        self.assertEqual(conn.execute("SELECT COUNT(*) FROM thread_search WHERE thread_id = ?", (tid,)).fetchone()[0], 0)
+        conn.close()
+
+    def test_fast_with_1000_chats(self):
+        import time
+        self.tb.backfill((self.tid(f"c{i}"), f"Chat {i}", f"2026-01-01T00:{i // 60:02d}:{i % 60:02d}+00:00")
+                         for i in range(1000))
+        for i in range(1000):
+            words = " ".join(f"word{(i * 7 + j) % 500}" for j in range(400))  # ~4 KB of text each
+            self.tb.index_text(self.tid(f"c{i}"), f"{words} {'needle' if i % 10 == 0 else ''}")
+        self.tb.mark_search_backfilled()
+        self.search("needle")  # warm up
+        for q in ("needle", "word42", "chat 9"):
+            start = time.perf_counter()
+            data = self.search(q)
+            elapsed_ms = (time.perf_counter() - start) * 1000
+            self.assertTrue(data["results"])
+            self.assertLess(elapsed_ms, 150, f"search for {q!r} took {elapsed_ms:.1f} ms")
+
+
 class MigrationTest(unittest.TestCase):
     """DFX-15: versioned migrations run by themselves and keep existing data."""
 
@@ -832,7 +968,11 @@ class MigrationTest(unittest.TestCase):
     def tearDown(self):
         os.chdir(_CWD)
 
-    SYSTEM_TABLES = {"schema_migrations", "checkpoints", "writes", "sqlite_sequence"}
+    SYSTEM_TABLES = {"schema_migrations", "checkpoints", "writes", "sqlite_sequence",
+                     # The chat search index (DFX-109) and FTS5's own tables behind it: rows
+                     # are keyed by thread_id and scoped through `threads`, like checkpoints.
+                     "thread_search", "thread_search_data", "thread_search_idx", "thread_search_content",
+                     "thread_search_docsize", "thread_search_config"}
 
     def owner_indexed(self, conn, table):
         for (name,) in conn.execute("SELECT name FROM sqlite_master WHERE type='index' AND tbl_name=?", (table,)):
@@ -845,7 +985,7 @@ class MigrationTest(unittest.TestCase):
 
     def test_fresh_database_has_owner_columns_and_indexes_everywhere(self):
         path = os.path.join(self.root, "fresh.db")
-        self.assertEqual(db.migrate(path), [1, 2, 3])
+        self.assertEqual(db.migrate(path), [1, 2, 3, 4])
         conn = sqlite3.connect(path)
         tables = {r[0] for r in conn.execute("SELECT name FROM sqlite_master WHERE type='table'")} - self.SYSTEM_TABLES
         self.assertGreaterEqual(tables, {"documents", "threads", "tool_policies", "tool_approval_decisions", "skills",
@@ -854,6 +994,7 @@ class MigrationTest(unittest.TestCase):
             cols = {r[1] for r in conn.execute(f"PRAGMA table_info({t})")}
             self.assertLessEqual({"workspace_id", "user_id"}, cols, t)
             self.assertTrue(self.owner_indexed(conn, t), f"{t} has no index on (workspace_id, user_id)")
+        self.assertIn("thread_search", {r[0] for r in conn.execute("SELECT name FROM sqlite_master")})
         self.assertEqual(conn.execute("PRAGMA journal_mode").fetchone()[0], "wal")
         self.assertEqual(db.migrate(path), [])  # already current
 
@@ -877,7 +1018,7 @@ class MigrationTest(unittest.TestCase):
         conn.commit()
         conn.close()
 
-        self.assertEqual(db.migrate(path), [1, 2, 3])
+        self.assertEqual(db.migrate(path), [1, 2, 3, 4])
         conn = sqlite3.connect(path)
         (row,) = conn.execute("SELECT workspace_id, user_id, filename, file_path, rag_chunks, size FROM documents").fetchall()
         new_path = os.path.join("data", "default", "default", "uploads", "a" * 32 + ".txt")
@@ -900,7 +1041,7 @@ class MigrationTest(unittest.TestCase):
                 db.migrate(path)
         conn = sqlite3.connect(path)
         self.assertNotIn("half_done", {r[0] for r in conn.execute("SELECT name FROM sqlite_master")})
-        self.assertEqual([r[0] for r in conn.execute("SELECT version FROM schema_migrations ORDER BY 1")], [1, 2, 3])
+        self.assertEqual([r[0] for r in conn.execute("SELECT version FROM schema_migrations ORDER BY 1")], [1, 2, 3, 4])
 
 
 class TwoUsersTest(ApiTestBase):
