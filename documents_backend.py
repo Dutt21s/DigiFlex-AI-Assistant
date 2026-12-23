@@ -11,10 +11,17 @@ Since DFX-15 every row belongs to a user in a workspace (the request
 context) and files live in data/{workspace}/{user}/uploads/. Every query
 here is scoped to the current context; the start-up clean-up walks all
 users, each under its own context.
+
+Since DFX-117 an upload from the app returns as soon as the file is stored;
+converting and indexing it (OCR can take minutes) runs on a few background
+workers. Its Space entry has status "indexing" until then. A file that can't
+be read is removed again, and the reason is kept for document_status().
 """
 import hashlib
 import logging
 import os
+import queue
+import threading
 import uuid
 from datetime import datetime, timezone
 from typing import BinaryIO, Optional, Union
@@ -106,14 +113,159 @@ def _unique_name(conn, name: str) -> str:
     return f"{stem} ({n}){ext}"
 
 
-def register_upload(display_name: str, file_path: str) -> dict:
+# ---------- background indexing (DFX-117) ----------
+
+INDEX_WORKERS = 2
+_jobs: "queue.Queue" = queue.Queue()
+_workers: list[threading.Thread] = []
+_workers_lock = threading.Lock()
+_in_flight: set[str] = set()  # stored paths queued or being indexed
+_in_flight_lock = threading.Lock()
+# file_id → why it could not be read, for files removed after a failed
+# background index (in memory; the chip asks within seconds).
+_failed: dict[str, str] = {}
+_FAILED_KEEP = 500
+
+
+def _worker() -> None:
+    while True:
+        job = _jobs.get()
+        try:
+            job()
+        except Exception:
+            log.exception("Background indexing job failed")
+        finally:
+            _jobs.task_done()
+
+
+def _start_workers() -> None:
+    # Daemon threads, so a reload or shutdown never waits for a long OCR;
+    # a file cut off that way is still "indexing" and resumes at start-up.
+    with _workers_lock:
+        while len(_workers) < INDEX_WORKERS:
+            t = threading.Thread(target=_worker, daemon=True, name=f"space-index-{len(_workers) + 1}")
+            t.start()
+            _workers.append(t)
+
+
+def _queue_index(name: str, file_path: str) -> None:
+    with _in_flight_lock:
+        if file_path in _in_flight:
+            return
+        _in_flight.add(file_path)
+    ctx = request_context.current()
+
+    def job():
+        try:
+            with request_context.use(ctx):
+                _index_in_background(name, file_path)
+        finally:
+            with _in_flight_lock:
+                _in_flight.discard(file_path)
+
+    _start_workers()
+    _jobs.put(job)
+
+
+def wait_for_indexing() -> None:
+    """Block until every queued file is indexed (tests, scripts)."""
+    _jobs.join()
+
+
+def _set_indexed(conn, file_path: str, chunks: int) -> bool:
+    """Mark a file done; False if its row is gone (deleted meanwhile)."""
+    cur = conn.execute(f"UPDATE documents SET rag_chunks = ?, index_status = NULL WHERE {OWNER} AND file_path = ?",
+                       (chunks, *_owner(), file_path))
+    conn.commit()
+    return cur.rowcount > 0
+
+
+def _remove_failed(file_path: str) -> None:
+    conn = _get_conn()
+    conn.execute(f"DELETE FROM documents WHERE {OWNER} AND file_path = ?", (*_owner(), file_path))
+    conn.commit()
+    conn.close()
+    _discard(file_path, extract_backend.sidecar_path(file_path))
+
+
+def _row_exists(file_path: str) -> bool:
+    conn = _get_conn()
+    row = conn.execute(f"SELECT 1 FROM documents WHERE {OWNER} AND file_path = ?", (*_owner(), file_path)).fetchone()
+    conn.close()
+    return row is not None
+
+
+def _index_in_background(name: str, file_path: str) -> None:
+    if not _row_exists(file_path):
+        return  # deleted before its turn came
+    try:
+        chunks = _ingest_file_rag(file_path, source_name=name)
+    except Exception as e:
+        if not _row_exists(file_path):
+            return  # deleted while it was being read: not a failure
+        log.warning("Could not read %r: %s", name, e)
+        _remove_failed(file_path)
+        if len(_failed) >= _FAILED_KEEP:
+            _failed.pop(next(iter(_failed)))
+        _failed[file_id_for(file_path)] = f"Couldn't read '{name}': {e}"
+        return
+    conn = _get_conn()
+    try:
+        still_there = _set_indexed(conn, file_path, chunks)
+        name_taken = conn.execute(f"SELECT 1 FROM documents WHERE {OWNER} AND filename = ?",
+                                  (*_owner(), name)).fetchone()
+    finally:
+        conn.close()
+    if not still_there and not name_taken:
+        # Deleted while it was being indexed: take its chunks back out.
+        shared_backend.remove_from_index(name)
+
+
+def resume_indexing() -> list[str]:
+    """Queue the current user's files still marked "indexing", e.g. cut off
+    by a restart. Returns their names."""
+    conn = _get_conn()
+    rows = conn.execute(f"SELECT filename, file_path FROM documents WHERE {OWNER} AND index_status = 'indexing'",
+                        _owner()).fetchall()
+    conn.close()
+    names = []
+    for name, _ in rows:
+        path = get_document_path(name)
+        if path is None:
+            continue
+        _queue_index(name, path)
+        names.append(name)
+    if names:
+        log.info("Resumed indexing of %s", ", ".join(names))
+    return names
+
+
+def document_status(file_id: str) -> Optional[dict]:
+    """A file's Space entry by file_id, or {"status": "failed", "error"}
+    when it could not be read and was removed; None if unknown."""
+    doc = find_document(file_id=file_id)
+    if doc is not None:
+        return doc
+    if file_id in _failed:
+        return {"file_id": file_id, "status": "failed", "error": _failed[file_id]}
+    return None
+
+
+# ---------- registering ----------
+
+def register_upload(display_name: str, file_path: str, background: bool = False) -> dict:
     """Register an already-stored file (see store_upload), index it for RAG
     and return its Space entry (see list_documents) plus "duplicate".
+
+    With background=True (the app's uploads, DFX-117) it returns at once with
+    status "indexing", and the file is converted and indexed on a background
+    worker; a file that can't be read is then removed. Otherwise it indexes
+    now, and on failure removes the stored file and its row and raises.
 
     A file whose content is already in Space reuses that entry: the new copy
     is discarded and nothing is indexed twice (DFX-102). A different file
     with a name already in Space gets a " (2)" suffix — no upload ever
-    replaces another. On failure the stored file and its row are removed."""
+    replaces another."""
     digest = file_sha256(file_path)
     conn = _get_conn()
     try:
@@ -124,20 +276,22 @@ def register_upload(display_name: str, file_path: str) -> dict:
                 return {**find_document(filename=existing), "duplicate": True}
         name = _unique_name(conn, display_name)
         conn.execute(
-            "INSERT INTO documents (workspace_id, user_id, filename, file_path, uploaded_at, rag_chunks, size, content_hash) "
-            "VALUES (?, ?, ?, ?, ?, 0, ?, ?)",
+            "INSERT INTO documents (workspace_id, user_id, filename, file_path, uploaded_at, rag_chunks, size, "
+            "content_hash, index_status) VALUES (?, ?, ?, ?, ?, 0, ?, ?, 'indexing')",
             (*_owner(), name, file_path, datetime.now(timezone.utc).isoformat(), os.path.getsize(file_path), digest),
         )
         conn.commit()
-        try:
-            num_chunks = _ingest_file_rag(file_path, source_name=name)
-        except BaseException:
-            conn.execute(f"DELETE FROM documents WHERE {OWNER} AND filename = ?", (*_owner(), name))
-            conn.commit()
-            _discard(file_path, extract_backend.sidecar_path(file_path))
-            raise
-        conn.execute(f"UPDATE documents SET rag_chunks = ? WHERE {OWNER} AND filename = ?", (num_chunks, *_owner(), name))
-        conn.commit()
+        if background:
+            _queue_index(name, file_path)
+        else:
+            try:
+                num_chunks = _ingest_file_rag(file_path, source_name=name)
+            except BaseException:
+                conn.execute(f"DELETE FROM documents WHERE {OWNER} AND filename = ?", (*_owner(), name))
+                conn.commit()
+                _discard(file_path, extract_backend.sidecar_path(file_path))
+                raise
+            _set_indexed(conn, file_path, num_chunks)
     finally:
         conn.close()
     return {**find_document(filename=name), "duplicate": False}
@@ -172,12 +326,19 @@ def _size_of(path: str, stored: Optional[int]) -> Optional[int]:
         return None
 
 
+def _status(index_status: Optional[str], chunks: int) -> str:
+    if index_status == "indexing":
+        return "indexing"
+    return "ready" if chunks else "no_text"
+
+
 def list_documents() -> list[dict]:
-    """The current user's Space, newest first. `status` is "ready" when text
-    was indexed, or "no_text" when none could be read (DFX-102)."""
+    """The current user's Space, newest first. `status` is "indexing" while
+    the file is being read (DFX-117), then "ready" when text was indexed, or
+    "no_text" when none could be read (DFX-102)."""
     conn = _get_conn()
     rows = conn.execute(
-        "SELECT filename, file_path, uploaded_at, rag_chunks, size, source_thread_id "
+        "SELECT filename, file_path, uploaded_at, rag_chunks, size, source_thread_id, index_status "
         f"FROM documents WHERE {OWNER} ORDER BY uploaded_at DESC", _owner()
     ).fetchall()
     conn.close()
@@ -191,7 +352,7 @@ def list_documents() -> list[dict]:
             "type": os.path.splitext(r[0])[1].lstrip(".").lower(),
             "size": _size_of(r[1], r[4]),
             "source_thread_id": r[5],
-            "status": "ready" if r[3] else "no_text",
+            "status": _status(r[6], r[3]),
         }
         for r in rows
     ]
@@ -298,8 +459,8 @@ def reindex_missing() -> list[str]:
     indexed = shared_backend.indexed_sources()
     fixed = []
     for d in list_documents():
-        if d["filename"] in indexed:
-            continue
+        if d["filename"] in indexed or d["status"] == "indexing":
+            continue  # an "indexing" file is resume_indexing's
         path = get_document_path(d["filename"])
         if path is None:
             continue
@@ -309,8 +470,7 @@ def reindex_missing() -> list[str]:
             log.warning("Could not re-index %r: %s", d["filename"], e)
             continue
         conn = _get_conn()
-        conn.execute(f"UPDATE documents SET rag_chunks = ? WHERE {OWNER} AND filename = ?", (chunks, *_owner(), d["filename"]))
-        conn.commit()
+        _set_indexed(conn, path, chunks)
         conn.close()
         if chunks:
             fixed.append(d["filename"])
@@ -339,8 +499,9 @@ def backfill_metadata() -> int:
 
 def space_maintenance() -> None:
     """Startup clean-up, run in the background for every user: drop index
-    chunks of files no longer in Space, fill in metadata, and index every
-    Space file that is missing from search (DFX-102, DFX-106)."""
+    chunks of files no longer in Space, fill in metadata, resume files whose
+    indexing was cut off (DFX-117), and index every Space file that is
+    missing from search (DFX-102, DFX-106)."""
     try:
         valid = set()
         for ctx in owners():
@@ -357,4 +518,5 @@ def space_maintenance() -> None:
                 backfill_metadata()
             except Exception:
                 log.exception("Space metadata backfill failed for %s/%s", ctx.workspace_id, ctx.user_id)
+            resume_indexing()
             reindex_missing()

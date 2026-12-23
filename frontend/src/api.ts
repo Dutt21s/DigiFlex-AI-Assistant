@@ -107,6 +107,8 @@ export interface UploadResult {
   filename: string;
   file_id: string;
   rag_chunks: number;
+  // "indexing" until the server has read the file (DFX-117); `readable` is set after.
+  status?: "indexing" | "ready" | "no_text";
   readable?: boolean;
   duplicate?: boolean; // same content was already in Space; this is that entry (DFX-102)
 }
@@ -143,6 +145,18 @@ export function uploadDocumentWithProgress(file: File, onProgress: (fraction: nu
   });
   return { promise, abort: () => xhr.abort() };
 }
+
+/** A Space file's reading status (DFX-117): "failed" means it could not be
+ *  read and is no longer in Space. */
+export interface FileStatus {
+  file_id: string;
+  filename?: string;
+  status: "indexing" | "ready" | "no_text" | "failed";
+  readable?: boolean;
+  error?: string;
+}
+export const getFileStatus = (fileId: string) =>
+  req<FileStatus>(`/api/files/${encodeURIComponent(fileId)}/status`);
 
 export const deleteDocument = (filename: string) =>
   req(`/api/documents/${encodeURIComponent(filename)}`, { method: "DELETE" });

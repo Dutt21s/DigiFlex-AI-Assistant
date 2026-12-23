@@ -11,7 +11,8 @@ export interface ComposerFile {
   key: string; // local id
   name: string; // local file name
   size: number;
-  status: "uploading" | "ready" | "failed";
+  // "indexing": uploaded, and the server is still reading it (DFX-117).
+  status: "uploading" | "indexing" | "ready" | "failed";
   progress: number; // 0–1 of bytes sent
   error?: string; // server message when failed
   warning?: string; // ready, but no text could be read
@@ -80,7 +81,7 @@ export interface DocumentItem {
   file_id: string;
   type?: string; // extension, e.g. "pdf"
   size?: number | null;
-  status?: "ready" | "no_text";
+  status?: "indexing" | "ready" | "no_text";
   source_thread_id?: string | null; // chat it was first sent in (DFX-102)
   file_path: string;
   uploaded_at: string;

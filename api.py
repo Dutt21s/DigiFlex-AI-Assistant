@@ -32,6 +32,7 @@ from langgraph_backend import (chatbot, delete_thread, ensure_search_indexed, en
 from documents_backend import (
     audit_stored_paths,
     clear_all_documents,
+    document_status,
     find_document,
     get_document_path,
     remove_document,
@@ -572,12 +573,33 @@ def documents_upload(file: UploadFile = File(...)):
         raise HTTPException(413, _too_large_detail())
     except ValueError as e:
         raise HTTPException(400, str(e))
+    # Returns once the file is stored; reading and indexing it (OCR can take
+    # minutes) runs in the background while the entry's status is
+    # "indexing" — poll GET /api/files/{file_id}/status (DFX-117).
     try:
-        doc = register_upload(display_name, path)
+        doc = register_upload(display_name, path, background=True)
     except Exception as e:
         raise HTTPException(400, f"Couldn't read '{display_name}': {e}")
     # A file already in Space (same content) comes back as that entry (DFX-102).
-    return {**doc, "readable": doc["rag_chunks"] > 0}
+    return _with_readable(doc)
+
+
+def _with_readable(doc: dict) -> dict:
+    """`readable` is known once indexing is done: false when no text was found."""
+    if doc.get("status") in ("ready", "no_text"):
+        return {**doc, "readable": doc["status"] == "ready"}
+    return doc
+
+
+@app.get("/api/files/{file_id}/status")
+def files_status(file_id: str):
+    """A Space file's status while it is being read: "indexing", then
+    "ready" / "no_text", or "failed" with an error if it could not be read
+    (it is then no longer in Space)."""
+    doc = document_status(file_id)
+    if doc is None:
+        raise HTTPException(404, "This file is no longer in Space.")
+    return _with_readable(doc)
 
 
 @app.get("/api/documents/{filename}/download")

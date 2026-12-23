@@ -331,12 +331,20 @@ def _m5_skill_routing(conn) -> None:
     """)
 
 
+def _m6_document_index_status(conn) -> None:
+    """Uploads are indexed in the background (DFX-117). index_status is
+    'indexing' while a file is converted and indexed; NULL means done (then
+    rag_chunks says whether any text was found), as for every older row."""
+    _add_column(conn, "documents", "index_status", "TEXT")
+
+
 MIGRATIONS: list[tuple[int, str, Callable]] = [
     (1, "base tables", _m1_base_tables),
     (2, "scope by user and workspace", _m2_scope_by_user_and_workspace),
     (3, "files under data/{workspace}/{user}", _m3_files_under_data),
     (4, "chat search index", _m4_chat_search_index),
     (5, "skill search index and routing log", _m5_skill_routing),
+    (6, "document index status", _m6_document_index_status),
 ]
 
 

@@ -178,7 +178,9 @@ export function SpaceDialog({
                   <span className="space-item-meta">
                     {meta}
                     {" · "}
-                    {d.status === "no_text"
+                    {d.status === "indexing"
+                      ? <span className="space-status">Reading file…</span>
+                      : d.status === "no_text"
                       ? <span className="space-status space-status-warn">No text found</span>
                       : <span className="space-status">Ready · {d.rag_chunks} {d.rag_chunks === 1 ? "chunk" : "chunks"}</span>}
                   </span>
