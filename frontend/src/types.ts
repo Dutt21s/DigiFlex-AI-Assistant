@@ -43,7 +43,7 @@ export interface ThreadSummary {
   title: string;
 }
 
-export type ToolRisk = "read" | "write" | "destructive";
+export type ToolRisk = "read" | "write" | "destructive" | "internal";
 export type ToolPolicy = "auto" | "ask" | "never";
 
 export interface PendingToolCall {
@@ -73,6 +73,14 @@ export interface ToolInfo {
   policy: ToolPolicy;
   default_policy: ToolPolicy;
   is_default: boolean;
+  // From the tool registry (DFX-75); optional so older responses still type-check.
+  category?: string;
+  runs_in?: "server" | "runtime" | "sandbox";
+  activation?: string; // "always" or "on_file:csv"
+  available?: boolean;
+  unavailable_reason?: string | null;
+  active?: boolean; // only with ?thread_id=
+  reason?: string;
 }
 
 export interface ToolDecisionRecord {

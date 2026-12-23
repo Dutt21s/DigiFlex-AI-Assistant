@@ -1659,6 +1659,30 @@ class SkillAttachmentTest(unittest.TestCase):
         self.assertIn("latest message names targets.xlsx, which is in their Space but not attached", system)
         self.assertIn('scope="space"', system)
 
+    def test_a_dev_only_tool_is_not_granted_without_env_dev(self):
+        """DFX-75: skills apply the registry's rules before the policy."""
+        from core.tools import registry
+        from langchain_core.tools import tool as lc_tool
+
+        @lc_tool
+        def echo_dev(text: str) -> str:
+            """Echo."""
+            return text
+
+        registry.register(registry.ToolSpec(name="echo_dev", label="Echo", description="", dev_only=True,
+                                            loader="shared_backend:search_tool", risk="internal",
+                                            surfaces=frozenset({"skill"})), replace=True)
+        self.addCleanup(registry.unregister, "echo_dev")
+        with mock.patch.dict(skills.AVAILABLE_TOOLS, {"echo_dev": echo_dev}):
+            skills.create_skill("Echoer", "Echoes.", "Dev", "Echo the input.", tools=["echo_dev"])
+            skills.publish_skill("echoer")
+            with mock.patch.dict(os.environ, {"ENV": ""}):
+                skills.execute_skill("echoer", "hi", "t-echo")
+            self.assertEqual(self.bound, [])
+            with mock.patch.dict(os.environ, {"ENV": "dev"}):
+                skills.execute_skill("echoer", "hi", "t-echo")
+            self.assertEqual(self.bound, [["echo_dev"]])
+
     def test_without_attachments_nothing_changes(self):
         skills.execute_skill("content-writing", "write a post", "t")
         self.assertEqual(self.bound, [])  # no tools granted
@@ -1735,6 +1759,18 @@ class SkillStepsTest(ApiTestBase):
         self.assertEqual([s["tool_call_id"] for s in steps[::2]], ["c1", "c2", "c3"])
         self.assertEqual(self.tool_runs, ["groupby_sum", "explode"])
 
+    def test_each_skill_tool_call_writes_one_audit_event(self):
+        """DFX-75: skill calls go through the registry's runner too."""
+        from core.tools import audit
+        skills.execute_skill("data-analysis", "sales by year", "t-audit")
+        events = list(reversed(audit.list_events(thread_id="t-audit")))
+        self.assertEqual([(e["tool_name"], e["source"], e["decision"], e["status"]) for e in events], [
+            ("analyze_data", "skill", "auto", "ok"),
+            ("generate_file", "skill", "blocked", None),
+            ("analyze_data", "skill", "auto", "error"),
+        ])
+        self.assertIn("groupby_sum", events[0]["args_summary"])
+
     def test_a_failing_callback_never_stops_the_skill(self):
         def boom(step):
             raise RuntimeError("listener gone")
@@ -1773,6 +1809,91 @@ class SkillStepsTest(ApiTestBase):
 
     def test_a_skill_run_outside_a_stream_has_no_writer(self):
         self.assertIsNone(graph_backend._skill_step_writer())
+
+
+class ToolsApiTest(ApiTestBase):
+    """DFX-75: /api/tools only gains fields; the per-chat view and the audit
+    log are new; the policy and decision routes are unchanged."""
+
+    OLD_FIELDS = {"name", "label", "description", "risk", "policy", "default_policy", "is_default"}
+
+    def test_tools_list_keeps_every_old_field_and_adds_the_new_ones(self):
+        tools = self.client.get("/api/tools").json()
+        self.assertEqual([t["name"] for t in tools], ["web_search", "retrieve_documents", "analyze_data", "generate_file"])
+        for t in tools:
+            self.assertTrue(self.OLD_FIELDS <= set(t), t)
+            self.assertEqual((t["available"], t["unavailable_reason"], t["activation"]), (True, None, "always"))
+            self.assertNotIn("active", t)  # only with ?thread_id=
+        gen = next(t for t in tools if t["name"] == "generate_file")
+        self.assertEqual((gen["risk"], gen["policy"], gen["default_policy"], gen["is_default"], gen["category"],
+                          gen["runs_in"]), ("write", "ask", "ask", True, "files", "server"))
+
+    def test_per_chat_view_says_what_is_active_and_why(self):
+        import threads_backend
+        threads_backend.backfill([])
+        threads_backend.touch("t-tools", "a chat")
+        self.client.put("/api/tools/web_search/policy", json={"policy": "never"})
+        tools = {t["name"]: t for t in self.client.get("/api/tools", params={"thread_id": "t-tools"}).json()}
+        self.assertEqual((tools["web_search"]["active"], tools["web_search"]["reason"]),
+                         (False, "Turned off in Tools & permissions."))
+        self.assertEqual((tools["retrieve_documents"]["active"], tools["retrieve_documents"]["reason"]),
+                         (True, "Always available."))
+        self.assertFalse(tools["analyze_data"]["active"])  # skills only
+        self.assertEqual(self.client.get("/api/tools", params={"thread_id": "not-mine"}).status_code, 404)
+
+    def test_policy_and_decision_routes_are_unchanged(self):
+        r = self.client.put("/api/tools/generate_file/policy", json={"policy": "auto"}).json()
+        self.assertEqual((r["policy"], r["is_default"]), ("auto", False))
+        r = self.client.delete("/api/tools/generate_file/policy").json()
+        self.assertEqual((r["policy"], r["is_default"]), ("ask", True))
+        self.assertEqual(self.client.put("/api/tools/nope/policy", json={"policy": "auto"}).status_code, 400)
+        self.assertEqual(self.client.delete("/api/tools/nope/policy").status_code, 404)
+        self.assertEqual(self.client.get("/api/tools/decisions").json(), [])
+
+    def test_events_route_reads_the_audit_log(self):
+        from core.tools import audit
+        import threads_backend
+        threads_backend.backfill([])
+        threads_backend.touch("t-ev", "a chat")
+        audit.record(tool_name="web_search", source="chat", decision="auto", policy="auto", thread_id="t-ev",
+                     tool_call_id="c1", args={"query": "q", "token": "secret-value"}, status="ok", duration_ms=5,
+                     output_chars=10)
+        audit.record(tool_name="web_search", source="chat", decision="auto", policy="auto", thread_id="other")
+        events = self.client.get("/api/tools/events", params={"thread_id": "t-ev"}).json()
+        self.assertEqual(len(events), 1)
+        self.assertEqual((events[0]["tool_call_id"], events[0]["status"], events[0]["truncated"]), ("c1", "ok", False))
+        self.assertNotIn("secret-value", events[0]["args_summary"])
+        self.assertEqual(len(self.client.get("/api/tools/events").json()), 2)
+        self.assertEqual(self.client.get("/api/tools/events", params={"thread_id": "not-mine"}).status_code, 404)
+
+    def test_events_are_per_user(self):
+        from core.tools import audit
+        import request_context
+        import threads_backend
+        threads_backend.backfill([])
+        threads_backend.touch("t-mine", "mine")
+        audit.record(tool_name="web_search", source="chat", decision="auto", policy="auto", thread_id="t-mine")
+        other = request_context.RequestContext(user_id="mallory", workspace_id="w2")
+        with request_context.use(other):
+            audit.record(tool_name="web_search", source="chat", decision="auto", policy="auto", thread_id="t-mine",
+                         tool_call_id="theirs")
+        mine = self.client.get("/api/tools/events").json()
+        self.assertEqual(len(mine), 1)
+        self.assertNotIn("theirs", [e["tool_call_id"] for e in mine])
+        in_thread = self.client.get("/api/tools/events", params={"thread_id": "t-mine"}).json()
+        self.assertEqual([e["tool_call_id"] for e in in_thread], [""])
+        with request_context.use(other):
+            self.assertEqual([e["tool_call_id"] for e in audit.list_events()], ["theirs"])
+
+    def test_dev_only_tools_are_hidden_unless_env_dev(self):
+        from core.tools import registry
+        registry.register(registry.ToolSpec(name="echo_test", label="Echo", description="dev", dev_only=True,
+                                            loader="shared_backend:search_tool", risk="internal"), replace=True)
+        self.addCleanup(registry.unregister, "echo_test")
+        with mock.patch.dict(os.environ, {"ENV": ""}):
+            self.assertNotIn("echo_test", [t["name"] for t in self.client.get("/api/tools").json()])
+        with mock.patch.dict(os.environ, {"ENV": "dev"}):
+            self.assertIn("echo_test", [t["name"] for t in self.client.get("/api/tools").json()])
 
 
 class AnalyzeDataEncodingTest(ApiTestBase):
@@ -1968,7 +2089,7 @@ class MigrationTest(unittest.TestCase):
 
     def test_fresh_database_has_owner_columns_and_indexes_everywhere(self):
         path = os.path.join(self.root, "fresh.db")
-        self.assertEqual(db.migrate(path), [1, 2, 3, 4, 5, 6])
+        self.assertEqual(db.migrate(path), [1, 2, 3, 4, 5, 6, 7])
         conn = sqlite3.connect(path)
         tables = {r[0] for r in conn.execute("SELECT name FROM sqlite_master WHERE type='table'")} - self.SYSTEM_TABLES
         self.assertGreaterEqual(tables, {"documents", "threads", "tool_policies", "tool_approval_decisions", "skills",
@@ -2002,7 +2123,7 @@ class MigrationTest(unittest.TestCase):
         conn.commit()
         conn.close()
 
-        self.assertEqual(db.migrate(path), [1, 2, 3, 4, 5, 6])
+        self.assertEqual(db.migrate(path), [1, 2, 3, 4, 5, 6, 7])
         conn = sqlite3.connect(path)
         (row,) = conn.execute("SELECT workspace_id, user_id, filename, file_path, rag_chunks, size FROM documents").fetchall()
         new_path = os.path.join("data", "default", "default", "uploads", "a" * 32 + ".txt")
@@ -2025,7 +2146,7 @@ class MigrationTest(unittest.TestCase):
                 db.migrate(path)
         conn = sqlite3.connect(path)
         self.assertNotIn("half_done", {r[0] for r in conn.execute("SELECT name FROM sqlite_master")})
-        self.assertEqual([r[0] for r in conn.execute("SELECT version FROM schema_migrations ORDER BY 1")], [1, 2, 3, 4, 5, 6])
+        self.assertEqual([r[0] for r in conn.execute("SELECT version FROM schema_migrations ORDER BY 1")], [1, 2, 3, 4, 5, 6, 7])
 
 
 class TwoUsersTest(ApiTestBase):

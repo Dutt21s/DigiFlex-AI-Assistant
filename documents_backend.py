@@ -534,3 +534,11 @@ def space_maintenance() -> None:
                 log.exception("Space metadata backfill failed for %s/%s", ctx.workspace_id, ctx.user_id)
             resume_indexing()
             reindex_missing()
+    try:
+        # Tool audit events are kept 90 days (DFX-75).
+        from core.tools import audit
+        removed = audit.purge_older_than(audit.RETENTION_DAYS)
+        if removed:
+            log.info("Removed %d tool audit events older than %d days", removed, audit.RETENTION_DAYS)
+    except Exception:
+        log.exception("Tool audit clean-up failed")

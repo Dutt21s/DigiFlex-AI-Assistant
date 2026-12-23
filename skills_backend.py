@@ -36,12 +36,11 @@ import yaml
 from pydantic import BaseModel, Field, ValidationError
 from langchain_core.messages import AIMessage, HumanMessage, SystemMessage, ToolMessage
 
-from shared_backend import (llm, embeddings, search_tool, retrieve_documents, analyze_data, load_attachment_text,
-                            space_file_names)
+from shared_backend import llm, embeddings, load_attachment_text, space_file_names
 import attachments
 import context_backend
 import tool_policy_backend
-from file_gen_backend import generate_file
+from core.tools import registry, runner
 import db
 import request_context
 
@@ -64,13 +63,10 @@ def _users_dir() -> str:
     return os.path.join(SKILLS_ROOT, "users", ctx.workspace_id, ctx.user_id)
 
 # The only tools a skill may ever be granted — never arbitrary code, never
-# a tool outside this registry.
-AVAILABLE_TOOLS = {
-    "web_search": search_tool,
-    "retrieve_documents": retrieve_documents,
-    "analyze_data": analyze_data,
-    "generate_file": generate_file,  # DFX-26; a write tool, so only if "Always allow"
-}
+# a tool outside the tool registry (core/tools/specs.py, DFX-75): the ones
+# whose spec is offered to skills. generate_file is a write tool, so a skill
+# only gets it with "Always allow" (DFX-26).
+AVAILABLE_TOOLS = {s.name: s.load() for s in registry.all_specs(include_dev=True) if "skill" in s.surfaces}
 
 MAX_SKILL_STEPS = 6
 # Reasoning steps (DFX-115): how much of each tool argument a step shows.
@@ -773,9 +769,20 @@ def execute_skill(skill_id: str, user_input: str, thread_id: str = "",
         # A skill's tool loop can't pause for approval, so it only gets tools
         # the user lets run without asking (Tools & permissions): `ask` and
         # `never` tools are withheld even if the skill was granted them (DFX-26).
+        # The registry's rules first (availability, dev-only, activation;
+        # DFX-75), then only tools that may run without asking.
+        skill_ctx = registry.ToolContext(
+            source="skill", thread_id=thread_id,
+            activated_file_types=frozenset(f["filename"].rsplit(".", 1)[1].lower() for f in attached_files
+                                           if "." in f.get("filename", "")))
+        offered = {s.name for s in registry.active_specs(skill_ctx, tool_policy_backend.get_policies())}
+        dropped = [t for t in tool_names if t in AVAILABLE_TOOLS and t not in offered]
+        if dropped:
+            logging.getLogger(__name__).info("Skill %s: tools not offered here: %s", skill_id, ", ".join(dropped))
         bound_tools, held_tools = tool_policy_backend.auto_tools(
-            [AVAILABLE_TOOLS[t] for t in tool_names if t in AVAILABLE_TOOLS]
+            [AVAILABLE_TOOLS[t] for t in tool_names if t in AVAILABLE_TOOLS and t in offered]
         )
+        held_tools = [t for t in held_tools if t in offered]
         tool_map = {t.name: t for t in bound_tools}
 
         # A Space file the user names but didn't attach is pointed out, as in chat (DFX-120).
@@ -828,22 +835,31 @@ def execute_skill(skill_id: str, user_input: str, thread_id: str = "",
                     break
                 for tool_call in response.tool_calls:
                     tool_fn = tool_map.get(tool_call["name"])
+                    spec = registry.get(tool_call["name"]) or registry.fallback_spec(tool_call["name"])
                     step_index += 1
                     if tool_fn is None:
                         result_text = f"Unauthorized tool requested: {tool_call['name']}"
                         report(tool_call, step_index, "blocked")
+                        runner.record_run(spec, None, source="skill", decision="blocked", policy="",
+                                          thread_id=thread_id, tool_call_id=tool_call.get("id", ""),
+                                          args=tool_call.get("args"))
                     else:
                         # Audit trail, as for chat's tool calls (DFX-26).
                         tool_policy_backend.record_decision(
                             tool_call["name"], "auto", "auto", thread_id=thread_id,
                             tool_call_id=tool_call.get("id", ""), args=tool_call.get("args"))
                         report(tool_call, step_index, "running")
-                        try:
-                            result_text = str(tool_fn.invoke(tool_call["args"], tool_config))
-                            report(tool_call, step_index, "done")
-                        except Exception as e:
-                            result_text = f"Tool error: {e}"
-                            report(tool_call, step_index, "error")
+                        # Time limit, truncation, errors as text, one audit event (DFX-75).
+                        result = runner.run(spec, tool_fn, tool_call["args"], tool_config,
+                                            on_late=runner.late_recorder(
+                                                spec, source="skill", decision="auto", policy="auto",
+                                                thread_id=thread_id, tool_call_id=tool_call.get("id", ""),
+                                                args=tool_call.get("args")))
+                        runner.record_run(spec, result, source="skill", decision="auto", policy="auto",
+                                          thread_id=thread_id, tool_call_id=tool_call.get("id", ""),
+                                          args=tool_call.get("args"))
+                        result_text = result.content
+                        report(tool_call, step_index, "done" if result.status == "ok" else "error")
                     messages.append(ToolMessage(content=result_text, tool_call_id=tool_call["id"]))
             final_message = messages[-1]
             if not isinstance(final_message, AIMessage):

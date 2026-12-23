@@ -141,3 +141,27 @@ test("DFX-105: #data-analysis with an attached CSV answers from that CSV", async
   expect(log[0].chosen_skill_id).toBe("data-analysis");
   expect(log[0].trigger).toBe("explicit");
 });
+
+test("DFX-75: Tools & permissions still loads from the registry, and a policy change sticks", async ({ page }) => {
+  // The real /api/tools: the old fields plus the registry's new ones.
+  const tools = await (await page.request.get("/api/tools")).json();
+  expect(tools.map((t: { name: string }) => t.name)).toEqual(["web_search", "retrieve_documents", "analyze_data", "generate_file"]);
+  expect(tools[0]).toMatchObject({ label: "Web search", risk: "read", activation: "always", available: true });
+
+  await page.goto("/");
+  await page.getByRole("button", { name: "Tools & permissions" }).first().click();
+  // Modal has no role="dialog" yet (logged separately), so find it by its title.
+  const dialog = page.locator(".modal-overlay").filter({ hasText: "Choose which tools the assistant may run" });
+  await expect(dialog.locator(".tools-row")).toHaveCount(4);
+  for (const label of ["Web search", "Search your files", "Analyze data", "Create files"]) {
+    await expect(dialog.locator(".tools-row").filter({ hasText: label })).toBeVisible();
+  }
+  const files = dialog.getByRole("radiogroup", { name: "Policy for Create files" });
+  await expect(files.getByRole("radio", { name: "Ask first" })).toHaveAttribute("aria-checked", "true");
+  await files.getByRole("radio", { name: "Always allow" }).click();
+  await expect(files.getByRole("radio", { name: "Always allow" })).toHaveAttribute("aria-checked", "true");
+  const saved = await (await page.request.get("/api/tools")).json();
+  expect(saved.find((t: { name: string }) => t.name === "generate_file").policy).toBe("auto");
+  await dialog.getByRole("button", { name: /Reset to default/ }).click();
+  await expect(files.getByRole("radio", { name: "Ask first" })).toHaveAttribute("aria-checked", "true");
+});

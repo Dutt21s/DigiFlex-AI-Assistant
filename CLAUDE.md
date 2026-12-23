@@ -29,12 +29,12 @@ START → skill_router ─┬─ skill_execution → END          (a skill answe
 | `documents_backend.py` | Space registry, uploads, background indexing (`index_status`), start-up maintenance |
 | `extract_backend.py` | Every upload → Markdown once (sidecar), OCR with page/time/pixel limits |
 | `context_backend.py` | Context-window budgeting/trimming |
-| `tool_policy_backend.py` | Per-tool approval policy (auto / ask / never) + decision log |
+| `tool_policy_backend.py` | Per-tool approval policy (auto / ask / never) + the Tools page's decision log; its catalog comes from the registry |
 | `threads_backend.py` | Chat list, titles, full-text search |
 | `db.py` | The only way into SQLite (`chatbot.db`): `db.connect()`, numbered `MIGRATIONS` (backup before each) |
 | `request_context.py` / `storage.py` / `safe_paths.py` | Per-user context; `data/{workspace}/{user}/{uploads,extracted,generated}`; path/name safety |
 | `kg_backend.py` | Knowledge graph (Neo4j, optional) |
-| `core/` | New home for backend code, no import-time side effects: `core/settings.py` (every env var, defaults; `get_settings()`), `core/tools/` (tool registry, DFX-75) |
+| `core/` | New home for backend code, no import-time side effects: `core/settings.py` (every env var, defaults; `get_settings()`), `core/tools/` (tool registry, see below) |
 
 **Frontend:** `App.tsx` owns chat state and the SSE loop; `api.ts` (fetch + SSE
 parser); `types.ts` (`ChatEvent` union lists every stream event: `token`, `status`,
@@ -48,8 +48,19 @@ LangGraph checkpoints) and `faiss_index/` live in the folder the API runs from (
 root). The FAISS index is one shared index; every chunk carries `workspace_id`,
 `user_id` and `file_id`, and searches filter on the current user.
 
-**Where things are heading (Sprint 2):** a tool registry in `core/tools/` (DFX-75)
-with one `ToolSpec` contract; the rest of the backend moves into `core/` with
+**Tools (DFX-75):** every tool is one `ToolSpec` in `core/tools/specs.py` (contract in
+`core/tools/registry.py`): risk, where it runs, chat/skill, availability rule,
+`activates_on` file types, timeout, output limit, prompt text. Specs point to the
+function (`"module:attribute"`, loaded lazily); the functions still live in
+`shared_backend.py` / `file_gen_backend.py` until DFX-17. `registry.decide()` picks a
+request's tools (available, used there, policy not `never`, activated if dynamic);
+chat and skills run every call through `core/tools/runner.py` (time limit,
+truncation marker, errors as text) and write one row to `tool_events`
+(`core/tools/audit.py`; args shortened and secrets removed). New tool: `/new-tool`.
+`GET /api/tools?thread_id=` shows what is active in a chat and why;
+`GET /api/tools/events` reads the audit log. Dev-only tools need `ENV=dev`.
+
+**Where things are heading:** the rest of the backend moves into `core/` with
 dependency injection in DFX-17.
 
 ## Commands

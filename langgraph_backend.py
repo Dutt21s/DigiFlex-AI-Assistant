@@ -10,8 +10,7 @@ import re
 import sqlite3
 import threading
 
-from shared_backend import llm, title_llm, search_tool, retrieve_documents, load_attachment_text, space_file_names
-from file_gen_backend import generate_file
+from shared_backend import llm, title_llm, load_attachment_text, space_file_names
 import skills_backend
 import skill_routing
 import tool_policy_backend
@@ -19,47 +18,68 @@ import context_backend
 import threads_backend
 import db
 import attachments
+from core.tools import registry, runner
+from core.tools.registry import ToolContext
 
-tools = [search_tool, retrieve_documents, generate_file]
+# Chat's tools come from the tool registry (core/tools/specs.py, DFX-75).
+# They are loaded here because this module already imports their modules;
+# tools_by_name stays a plain dict (tests swap entries in it).
+tools = [s.load() for s in registry.all_specs() if "chat" in s.surfaces]
 tools_by_name = {t.name: t for t in tools}
 
-# How each tool is described to the model. Only tools whose policy isn't
-# `never` are bound AND described, so a disabled tool is invisible to the
-# model (DFX-45).
-TOOL_PROMPTS = {
-    "web_search": (
-        "web_search — for current events, facts, or anything you're not "
-        "confident about from your own knowledge."
-    ),
-    "retrieve_documents": (
-        "retrieve_documents — for anything that could be found in files "
-        "the user has uploaded (PDFs, Word docs, spreadsheets, slides, "
-        "images)."
-    ),
-    "generate_file": (
-        "generate_file — create a downloadable file (PDF, DOCX, XLSX, "
-        "PPTX, HTML, CSV, TXT, or ZIP) whenever the user asks to create, "
-        "export, save, or download any document. Always call this tool "
-        "when the user wants a file — never say you can't create files. "
-        "The tool returns a markdown download link; include it verbatim "
-        "in your reply so the user can click it."
-    ),
-}
+# How each tool is described to the model, from its spec. Only tools that
+# are offered this turn are bound AND described, so a disabled tool is
+# invisible to the model (DFX-45).
+TOOL_PROMPTS = {s.name: s.prompt for s in registry.all_specs(include_dev=True) if s.prompt}
 
 
-def active_tools() -> list:
-    """Tools the model may see this turn: everything not set to `never`."""
-    return tool_policy_backend.allowed_tools(tools)
+def _tool(name: str):
+    """The tool object for a name (tools_by_name first, so tests can swap it)."""
+    if name in tools_by_name:
+        return tools_by_name[name]
+    spec = registry.get(name)
+    return spec.load() if spec else None
+
+
+def _file_type(name: str) -> str:
+    return name.rsplit(".", 1)[1].lower() if "." in (name or "") else ""
+
+
+def thread_file_types(state) -> frozenset:
+    """File types read in this chat so far: reported by tools (graph state)
+    and attached to its messages (DFX-75 dynamic activation)."""
+    types = set((state or {}).get("activated_file_types") or [])
+    for a in attachments.thread_attachments((state or {}).get("messages") or []):
+        if _file_type(a.get("filename", "")):
+            types.add(_file_type(a["filename"]))
+    return frozenset(types)
+
+
+def active_tools(ctx: ToolContext = None) -> list:
+    """Tools the model may see this turn (registry.decide: available, used
+    in chat, policy not `never`, and activated when they are dynamic)."""
+    ctx = ctx or ToolContext(source="chat")
+    specs = registry.active_specs(ctx, tool_policy_backend.get_policies())
+    return [t for t in (_tool(s.name) for s in specs) if t is not None]
+
+
+def _prompt_for(tool) -> str:
+    spec = registry.get(tool.name)
+    return (spec.prompt if spec and spec.prompt else None) or f"{tool.name} — {tool.description}"
 
 
 def build_system_prompt(enabled_tools=None, attached_files=None, mentioned_files=()) -> SystemMessage:
     today = datetime.now().strftime("%A, %B %d, %Y")
     enabled = enabled_tools if enabled_tools is not None else active_tools()
     names = [t.name for t in enabled]
-    disabled = [t.name for t in tools if t.name not in names]
+    # Only tools the user turned off are named as off; a tool that appears
+    # later (dynamic) or isn't used in chat is simply not mentioned.
+    policies = tool_policy_backend.get_policies()
+    disabled = [s.name for s in registry.all_specs() if "chat" in s.surfaces and s.name not in names
+                and policies.get(s.name, registry.default_policy(s)) == "never"]
 
     if names:
-        lines = "\n".join(f"{i}. {TOOL_PROMPTS[n]}" for i, n in enumerate(names, 1))
+        lines = "\n".join(f"{i}. {_prompt_for(t)}" for i, t in enumerate(enabled, 1))
         tools_section = f"You have {len(names)} tool(s) available:\n{lines}\n\n"
     else:
         tools_section = "You have no tools available this turn; answer from your own knowledge.\n\n"
@@ -95,8 +115,23 @@ def build_system_prompt(enabled_tools=None, attached_files=None, mentioned_files
     ))
 
 
+def _merge_file_types(old, new):
+    """Union, in first-seen order (activation lasts the rest of the thread)."""
+    out = list(old or [])
+    for t in new or []:
+        if t not in out:
+            out.append(t)
+    return out
+
+
 class ChatState(TypedDict):
     messages: Annotated[list[BaseMessage], add_messages]
+    # File types read in this thread, for tools that appear after a file of
+    # that type is read (DFX-75). Missing in older checkpoints: empty.
+    activated_file_types: Annotated[list[str], _merge_file_types]
+    # Approval outcome per pending tool call ({id: {"decision", "policy"}}),
+    # from human_review to tools for the audit event (DFX-75).
+    tool_decisions: Optional[dict]
     thread_title: Optional[str]
     # Agent Skills routing — set by skill_router_node, consumed (and reset)
     # by skill_execution_node. Plain (non-Annotated) fields are last-write-
@@ -214,8 +249,8 @@ def prepare_model_input(messages, enabled_tools) -> list[BaseMessage]:
     return [system] + history
 
 
-def chat_node(state: ChatState):
-    enabled = active_tools()
+def chat_node(state: ChatState, config=None):
+    enabled = active_tools(_chat_context(state, config))
     model = llm.bind_tools(enabled) if enabled else llm
     response = model.invoke(prepare_model_input(state['messages'], enabled))
     return {"messages": [response]}
@@ -241,6 +276,22 @@ BLOCKED_TEXT = (
     "not run. Answer without it, and tell the user they can enable it "
     "under Tools & permissions if they want this."
 )
+NOT_OFFERED_TEXT = (
+    "The {tool} tool is not available in this conversation right now, so it "
+    "was not run. Answer with the tools you were given, or without tools."
+)
+
+
+def _chat_context(state, config) -> ToolContext:
+    thread_id = (config or {}).get("configurable", {}).get("thread_id", "")
+    return ToolContext(source="chat", thread_id=thread_id, activated_file_types=thread_file_types(state))
+
+
+def _offered_names(state, config, policies=None) -> set[str]:
+    """Names of the tools offered to the model for this state (the same
+    decision chat_node binds from, DFX-75)."""
+    policies = policies if policies is not None else tool_policy_backend.get_policies()
+    return {s.name for s in registry.active_specs(_chat_context(state, config), policies)}
 
 
 def _skip_message(tool_call: dict, text: str, reason: str) -> ToolMessage:
@@ -275,11 +326,16 @@ def human_review_node(state: ChatState, config) -> Command[Literal["tools", "cha
     thread_id = config.get("configurable", {}).get("thread_id", "")
     policies = tool_policy_backend.get_policies()
 
-    auto_calls, ask_calls, blocked_calls = [], [], []
+    # Only tools the model was offered this turn may run: the same decision
+    # chat_node bound from (availability, dev-only, activation, policy).
+    offered = _offered_names(state, config, policies)
+    auto_calls, ask_calls, blocked_calls, not_offered = [], [], [], []
     for tc in last_message.tool_calls:
         policy = policies.get(tc["name"], tool_policy_backend.default_policy(tc["name"]))
-        if tc["name"] not in tools_by_name or policy == "never":
+        if policy == "never":
             blocked_calls.append(tc)
+        elif tc["name"] not in offered:
+            not_offered.append(tc)
         elif policy == "ask":
             ask_calls.append(tc)
         else:
@@ -310,14 +366,30 @@ def human_review_node(state: ChatState, config) -> Command[Literal["tools", "cha
     new_messages: list = []
     edited_args: dict[str, dict] = {}
     run_count = 0
+    # For the audit event: calls that run carry their decision to `tools`;
+    # calls that don't run get their event here (DFX-75).
+    tool_decisions: dict[str, dict] = {}
+
+    def audit_not_run(tc, decision, policy):
+        spec = registry.get(tc["name"]) or registry.fallback_spec(tc["name"])
+        runner.record_run(spec, None, source="chat", decision=decision, policy=policy, thread_id=thread_id,
+                          tool_call_id=tc["id"], args=tc["args"])
 
     for tc in blocked_calls:
         record(tc["name"], "blocked", policies.get(tc["name"], "never"),
                thread_id=thread_id, tool_call_id=tc["id"], args=tc["args"])
+        audit_not_run(tc, "blocked", policies.get(tc["name"], "never"))
         new_messages.append(_skip_message(tc, BLOCKED_TEXT, "blocked"))
+
+    for tc in not_offered:
+        policy = policies.get(tc["name"], tool_policy_backend.default_policy(tc["name"]))
+        record(tc["name"], "blocked", policy, thread_id=thread_id, tool_call_id=tc["id"], args=tc["args"])
+        audit_not_run(tc, "blocked", policy)
+        new_messages.append(_skip_message(tc, NOT_OFFERED_TEXT, "not_offered"))
 
     for tc in auto_calls:
         record(tc["name"], "auto", "auto", thread_id=thread_id, tool_call_id=tc["id"], args=tc["args"])
+        tool_decisions[tc["id"]] = {"decision": "auto", "policy": "auto"}
         run_count += 1
 
     for tc in ask_calls:
@@ -331,9 +403,11 @@ def human_review_node(state: ChatState, config) -> Command[Literal["tools", "cha
                 tool_policy_backend.set_policy(tc["name"], "auto")
             label = "approve_always" if d.get("always") else action
             record(tc["name"], label, "ask", thread_id=thread_id, tool_call_id=tc["id"], args=args)
+            tool_decisions[tc["id"]] = {"decision": "edited" if action == "edit" else "approved", "policy": "ask"}
             run_count += 1
         else:
             record(tc["name"], "skip", "ask", thread_id=thread_id, tool_call_id=tc["id"], args=tc["args"])
+            audit_not_run(tc, "skipped", "ask")
             new_messages.append(_skip_message(tc, SKIPPED_TEXT, "user"))
 
     if edited_args:
@@ -344,7 +418,8 @@ def human_review_node(state: ChatState, config) -> Command[Literal["tools", "cha
         ]
         new_messages.insert(0, last_message.model_copy(update={"tool_calls": updated_calls}))
 
-    return Command(goto="tools" if run_count else "chat_node", update={"messages": new_messages})
+    return Command(goto="tools" if run_count else "chat_node",
+                   update={"messages": new_messages, "tool_decisions": tool_decisions})
 
 
 def _last_ai_index(messages) -> int:
@@ -353,29 +428,47 @@ def _last_ai_index(messages) -> int:
 
 def tools_node(state: ChatState, config):
     """Runs every tool call on the latest AIMessage that doesn't already have
-    a ToolMessage (i.e. wasn't skipped or blocked in human_review). Errors
-    become error ToolMessages so every tool_call_id always gets an answer."""
+    a ToolMessage (i.e. wasn't skipped or blocked in human_review), through
+    the registry's runner (DFX-75): time limit, output truncation, errors as
+    error ToolMessages (so every tool_call_id always gets an answer), and one
+    audit event each. File types a call read switch on tools that appear
+    after such a file (dynamic activation)."""
     messages = state["messages"]
     ai_idx = _last_ai_index(messages)
     answered = {m.tool_call_id for m in messages[ai_idx + 1:] if isinstance(m, ToolMessage)}
+    decisions = state.get("tool_decisions") or {}
+    thread_id = config.get("configurable", {}).get("thread_id", "")
+    offered = _offered_names(state, config)  # second check: never run a tool that wasn't offered
 
     # In a thread with attached files, retrieve_documents searches only them.
     config = attachments.scope_config(config, messages)
-    results = []
+    results, read_types = [], set()
     for tc in messages[ai_idx].tool_calls:
         if tc["id"] in answered:
             continue
-        tool = tools_by_name[tc["name"]]
-        try:
-            results.append(tool.invoke({**tc, "type": "tool_call"}, config))
-        except Exception as e:
-            results.append(ToolMessage(
-                content=f"Error running {tc['name']}: {e}",
-                tool_call_id=tc["id"],
-                name=tc["name"],
-                status="error",
-            ))
-    return {"messages": results}
+        spec = registry.get(tc["name"]) or registry.fallback_spec(tc["name"])
+        tool = _tool(tc["name"]) if tc["name"] in offered else None
+        d = decisions.get(tc["id"]) or {"decision": "auto", "policy": "auto"}
+        if tool is None:
+            result = runner.ToolResult(content=f"Error running {tc['name']}: not available in this conversation",
+                                       status="error", error="not offered")
+        else:
+            result = runner.run(spec, tool, tc["args"], config, on_late=runner.late_recorder(
+                spec, source="chat", decision=d["decision"], policy=d["policy"], thread_id=thread_id,
+                tool_call_id=tc["id"], args=tc["args"]))
+        runner.record_run(spec, result, source="chat", decision=d["decision"], policy=d["policy"],
+                          thread_id=thread_id, tool_call_id=tc["id"], args=tc["args"])
+        if result.status == "ok":
+            read_types |= registry.file_types_read(spec, tc["args"], result.content)
+        results.append(ToolMessage(content=result.content, tool_call_id=tc["id"], name=tc["name"],
+                                   status="success" if result.status == "ok" else "error"))
+    return {"messages": results, "activated_file_types": sorted(read_types), "tool_decisions": {}}
+
+
+def tool_status_for_thread(thread_id: str) -> ToolContext:
+    """The tool context of a chat, for GET /api/tools?thread_id= (DFX-75)."""
+    state = chatbot.get_state({"configurable": {"thread_id": thread_id}})
+    return ToolContext(source="chat", thread_id=thread_id, activated_file_types=thread_file_types(state.values))
 
 
 

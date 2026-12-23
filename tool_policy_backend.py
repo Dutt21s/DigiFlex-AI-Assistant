@@ -8,7 +8,11 @@ Every tool the assistant can call has a policy for the current user:
     never  — the tool is not offered to the model at all
 
 When a user has not chosen a policy, the default comes from the tool's risk
-class: read-only tools are `auto`; write and destructive tools are `ask`.
+class: read-only and internal tools are `auto`; write and destructive tools
+are `ask`.
+
+The tools themselves are defined once, in the tool registry
+(core/tools/specs.py, DFX-75); TOOL_CATALOG is built from it.
 
 Policies are stored per user in a workspace: the request context (DFX-15),
 which is one default user until sign-in exists.
@@ -23,37 +27,28 @@ from typing import Optional
 
 import db
 import request_context
+from core.tools import registry
 
 
 POLICIES = ("auto", "ask", "never")
-RISK_CLASSES = ("read", "write", "destructive")
-DEFAULT_POLICY_BY_RISK = {"read": "auto", "write": "ask", "destructive": "ask"}
+RISK_CLASSES = registry.RISKS
+DEFAULT_POLICY_BY_RISK = {"read": "auto", "internal": "auto", "write": "ask", "destructive": "ask"}
 
-# Catalog of every tool the platform exposes, with its risk class. A tool not
-# listed here is treated as destructive (so it defaults to `ask`) — new tools
-# are safe-by-default until someone classifies them.
-TOOL_CATALOG: dict[str, dict] = {
-    "web_search": {
-        "label": "Web search",
-        "description": "Searches the web for current information.",
-        "risk": "read",
-    },
-    "retrieve_documents": {
-        "label": "Search your files",
-        "description": "Looks up passages in documents you've uploaded to Space.",
-        "risk": "read",
-    },
-    "analyze_data": {
-        "label": "Analyze data",
-        "description": "Runs read-only analysis over uploaded spreadsheets (used by skills).",
-        "risk": "read",
-    },
-    "generate_file": {
-        "label": "Create files",
-        "description": "Creates a downloadable file (PDF, DOCX, XLSX, PPTX, …) on the server.",
-        "risk": "write",
-    },
-}
+
+def catalog() -> dict[str, dict]:
+    """Every tool offered now (dev-only tools need ENV=dev), from the
+    registry. A tool not in it is treated as destructive (so it defaults to
+    `ask`): new tools are safe by default until someone classifies them."""
+    return {s.name: {"label": s.label, "description": s.description, "risk": s.risk, "spec": s}
+            for s in registry.all_specs()}
+
+
+def __getattr__(name):
+    # TOOL_CATALOG stays importable; it is computed so ENV and newly
+    # registered tools are always reflected.
+    if name == "TOOL_CATALOG":
+        return catalog()
+    raise AttributeError(name)
 
 
 def _now() -> str:
@@ -65,11 +60,13 @@ def _get_conn():
 
 
 def risk_of(tool_name: str) -> str:
-    return TOOL_CATALOG.get(tool_name, {}).get("risk", "destructive")
+    spec = registry.get(tool_name)
+    return spec.risk if spec else "destructive"
 
 
 def default_policy(tool_name: str) -> str:
-    return DEFAULT_POLICY_BY_RISK[risk_of(tool_name)]
+    spec = registry.get(tool_name)
+    return registry.default_policy(spec) if spec else DEFAULT_POLICY_BY_RISK["destructive"]
 
 
 def _owner() -> tuple[str, str]:
@@ -94,14 +91,14 @@ def get_policies() -> dict[str, str]:
     conn = _get_conn()
     stored = dict(conn.execute(f"SELECT tool_name, policy FROM tool_policies WHERE {OWNER}", _owner()).fetchall())
     conn.close()
-    names = set(TOOL_CATALOG) | set(stored)
+    names = {s.name for s in registry.all_specs(include_dev=True)} | set(stored)
     return {name: stored.get(name, default_policy(name)) for name in names}
 
 
 def set_policy(tool_name: str, policy: str) -> str:
     if policy not in POLICIES:
         raise ValueError(f"Unknown policy '{policy}'. Use one of: {', '.join(POLICIES)}.")
-    if tool_name not in TOOL_CATALOG:
+    if tool_name not in catalog():
         raise ValueError(f"Unknown tool '{tool_name}'.")
     conn = _get_conn()
     conn.execute(
@@ -122,21 +119,36 @@ def reset_policy(tool_name: str) -> str:
     return default_policy(tool_name)
 
 
-def list_tools() -> list[dict]:
-    """Catalog + effective policy, for the Tools & permissions page."""
+def list_tools(ctx: Optional[registry.ToolContext] = None) -> list[dict]:
+    """Catalog + effective policy, for the Tools & permissions page. The
+    original fields are unchanged; DFX-75 adds category, runs_in,
+    activation, available and unavailable_reason, and, given a chat's
+    context (`ctx`), whether each tool is active there and why."""
     policies = get_policies()
+    decisions = {d.spec.name: d for d in registry.decide(ctx, policies)} if ctx is not None else {}
     out = []
-    for name, meta in TOOL_CATALOG.items():
-        policy = policies[name]
-        out.append({
-            "name": name,
-            "label": meta["label"],
-            "description": meta["description"],
-            "risk": meta["risk"],
+    for spec in registry.all_specs():
+        policy = policies[spec.name]
+        unavailable = spec.unavailable_reason(ctx)
+        row = {
+            "name": spec.name,
+            "label": spec.label,
+            "description": spec.description,
+            "risk": spec.risk,
             "policy": policy,
-            "default_policy": default_policy(name),
-            "is_default": policy == default_policy(name),
-        })
+            "default_policy": default_policy(spec.name),
+            "is_default": policy == default_policy(spec.name),
+            "category": spec.category,
+            "runs_in": spec.runs_in,
+            "activation": spec.activation,
+            "available": unavailable is None,
+            "unavailable_reason": unavailable,
+        }
+        if ctx is not None:
+            d = decisions.get(spec.name)
+            row["active"] = bool(d and d.active)
+            row["reason"] = d.reason if d else "Not offered."
+        out.append(row)
     return out
 
 
