@@ -162,5 +162,96 @@ class RenderTest(unittest.TestCase):
         self.assertTrue(fg._make_pdf("", "empty").endswith(".pdf"))
 
 
+class PdfUnicodeTest(unittest.TestCase):
+    """DFX-116: ₹, €, £ and Indian scripts render in generated PDFs."""
+
+    TEXT = ("# Q3 सारांश ₹\n\nRevenue **₹4.2 million**, costs *₹3.1M*, EU €1.2M, UK £0.8M.\n\n"
+            "हिन्दी: भारत की राजधानी नई दिल्ली है। **बोल्ड हिन्दी**\n\n"
+            "বাংলা: আমার সোনার বাংলা। தமிழ்: வணக்கம்.\n\n"
+            "| Item | राशि |\n|---|---|\n| किराया | ₹12,000 |\n\n`total = \"₹\"`\n")
+
+    def setUp(self):
+        self._orig = fg.generated_dir
+        self._dir = tempfile.mkdtemp(prefix="docgen-unicode-")
+        fg.generated_dir = lambda: self._dir
+
+    def tearDown(self):
+        fg.generated_dir = self._orig
+
+    def make(self, text=None):
+        from pypdf import PdfReader
+        path = os.path.join(self._dir, fg._make_pdf(text or self.TEXT, "unicode"))
+        reader = PdfReader(path)
+        fonts = set()
+        for page in reader.pages:
+            for f in page["/Resources"]["/Font"].values():
+                fonts.add(str(f.get_object()["/BaseFont"]))
+        return "".join(p.extract_text() for p in reader.pages), fonts
+
+    def test_rupee_euro_pound_are_real_characters(self):
+        text, _ = self.make()
+        for ch in "₹€£":
+            self.assertIn(ch, text)
+        self.assertIn("₹4.2 million", text)
+        self.assertNotIn("■", text)
+
+    def test_bundled_fonts_are_embedded_for_each_script_and_weight(self):
+        _, fonts = self.make()
+        names = " ".join(fonts)
+        # Embedded subsets carry the fonts' own names (e.g. /AAAAAA+NotoSans-Bold).
+        for name in ("NotoSans-Regular", "NotoSans-Bold", "NotoSans-Italic", "NotoSansMono-Regular",
+                     "NotoSansDevanagari-Regular", "NotoSansDevanagari-Bold", "NotoSansBengali-Regular",
+                     "NotoSansTamil-Regular"):
+            self.assertRegex(names, rf"\+{name}\b", name)
+        # /Helvetica is only ReportLab's default page font; no text is set in it.
+
+    def test_indian_scripts_are_shaped(self):
+        from reportlab.pdfbase import pdfmetrics
+        fg.pdf_fonts()
+        import uharfbuzz  # noqa: F401  (ReportLab shapes only when it can import this)
+        self.assertTrue(pdfmetrics.getFont("DFXDevanagari").shapable)
+        # Shaping reorders the i-sign before its consonant: कि is one cluster of
+        # two glyphs drawn sign-first, so its glyph ids differ from the plain cmap order.
+        from reportlab.pdfbase.ttfonts import shapeStr
+        shaped = shapeStr("कि", "DFXDevanagari", 12)
+        self.assertTrue(hasattr(shaped, "__shapeData__"))
+
+    def test_a_word_keeps_one_font(self):
+        fonts = fg.pdf_fonts()
+        runs = fg._font_runs("हिन्दी: भारत, Revenue ₹4.2", fg.SANS, fonts)
+        self.assertEqual(runs, [("DFXDevanagari", "हिन्दी: भारत, "), (fg.SANS, "Revenue ₹4.2")])
+        self.assertEqual(fg._font_runs("বাংলা: ok", fg.SANS, fonts), [("DFXBengali", "বাংলা: "), (fg.SANS, "ok")])
+        self.assertEqual(fg._font_runs("x = ₹", fg.MONO, fonts), [(fg.MONO, "x = ₹")])
+
+    def test_bold_script_text_uses_the_bold_face(self):
+        markup = fg._pdf_inline(parse_inline("**बोल्ड** text"))
+        self.assertIn('<font face="DFXDevanagari-Bold">बोल्ड</font>', markup)
+        self.assertIn('<font face="DFXDevanagari-Bold">', fg._pdf_inline(parse_inline("सारांश"), bold=True))
+
+    def test_without_the_fonts_pdfs_still_build_with_helvetica(self):
+        saved_dir, saved = fg.FONT_DIR, fg._fonts
+        try:
+            fg.FONT_DIR, fg._fonts = fg.Path(self._dir) / "no-fonts-here", None
+            with self.assertLogs(fg.log, "ERROR"):
+                path = os.path.join(self._dir, fg._make_pdf("Plain **text** and `code`", "fallback"))
+            with open(path, "rb") as f:
+                data = f.read()
+            self.assertIn(b"Helvetica", data)
+            self.assertEqual(fg._pdf_inline(parse_inline("`x`")), '<font face="Courier">x</font>')
+        finally:
+            fg.FONT_DIR, fg._fonts = saved_dir, saved
+
+    def test_docx_keeps_the_characters(self):
+        from docx import Document
+        doc = Document(os.path.join(self._dir, fg._make_docx(self.TEXT, "unicode")))
+        text = "\n".join(p.text for p in doc.paragraphs)
+        self.assertIn("₹4.2 million", text)
+        self.assertIn("हिन्दी", text)
+
+    def test_fonts_are_licensed_for_bundling(self):
+        with open(os.path.join(ROOT, "assets", "fonts", "OFL.txt")) as f:
+            self.assertIn("SIL Open Font License, Version 1.1", f.read())
+
+
 if __name__ == "__main__":
     unittest.main()

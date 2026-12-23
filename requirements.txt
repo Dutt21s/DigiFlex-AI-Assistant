@@ -85,6 +85,7 @@ openpyxl
 python-pptx
 python-docx
 reportlab
+uharfbuzz  # text shaping for Indian scripts in generated PDFs (DFX-116)
 pytesseract
 langchain-huggingface
 sentence-transformers

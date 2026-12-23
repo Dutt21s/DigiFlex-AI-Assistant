@@ -82,6 +82,7 @@ dependencies = [
     "typing-extensions>=4.16.0",
     "typing-inspection>=0.4.4",
     "tzdata>=2026.3",
+    "uharfbuzz>=0.57.0",
     "urllib3>=2.7.0",
     "watchdog>=6.0.0",
     "xxhash>=4.0.1",

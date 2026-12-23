@@ -9,9 +9,11 @@ and served via GET /api/generated/<filename>.
 import csv
 import io
 import json
+import logging
 import os
 import re
 import textwrap
+import threading
 import uuid
 import zipfile
 from datetime import datetime
@@ -22,6 +24,8 @@ from langchain_core.tools import tool
 from doc_markdown import parse_markdown
 
 import storage
+
+log = logging.getLogger(__name__)
 
 
 def generated_dir() -> str:
@@ -49,15 +53,122 @@ def _url(filename: str) -> str:
 
 
 # ── PDF ──────────────────────────────────────────────────────────────────────
+#
+# ReportLab's built-in Helvetica/Courier cover Latin-1 only, so ₹ and Indian
+# scripts came out as black boxes (DFX-116). PDFs use the bundled Noto fonts
+# (assets/fonts, OFL): Noto Sans for text, Noto Sans Mono for code, and one
+# Noto Sans font per Indian script, chosen per run of text. Indian scripts
+# are shaped with HarfBuzz so vowel signs and conjuncts sit correctly.
 
-def _pdf_inline(spans) -> str:
-    """ReportLab paragraph markup for formatted spans (text is XML-escaped)."""
+FONT_DIR = Path(__file__).resolve().parent / "assets" / "fonts"
+SANS, MONO = "DFXSans", "DFXMono"
+# Fallback families, tried in order for characters the main font lacks.
+SCRIPT_FONTS = ["Devanagari", "Bengali", "Gurmukhi", "Gujarati", "Oriya", "Tamil", "Telugu", "Kannada", "Malayalam"]
+
+_fonts_lock = threading.Lock()
+_fonts: dict | None = None  # family → set of code points it covers; {} if the fonts could not load
+
+
+def _register_family(family: str, files: dict) -> set:
+    """Register one family's faces (missing italics reuse the upright ones)."""
+    from reportlab.lib.fonts import addMapping
+    from reportlab.pdfbase import pdfmetrics
+    from reportlab.pdfbase.ttfonts import TTFont
+
+    names = {}
+    for style, fname in files.items():
+        name = f"{family}-{style}" if style != "Regular" else family
+        pdfmetrics.registerFont(TTFont(name, str(FONT_DIR / fname)))
+        names[style] = name
+    regular = names["Regular"]
+    bold = names.get("Bold", regular)
+    italic = names.get("Italic", regular)
+    bold_italic = names.get("BoldItalic", bold)
+    for b, i, name in ((0, 0, regular), (1, 0, bold), (0, 1, italic), (1, 1, bold_italic)):
+        addMapping(family, b, i, name)
+        for alias in names.values():  # e.g. <i> inside a bold heading
+            addMapping(alias, b, i, name)
+    return set(pdfmetrics.getFont(regular).face.charToGlyph)
+
+
+def pdf_fonts() -> dict:
+    """Register the bundled fonts once. Returns {family: covered code points};
+    empty if they could not be loaded (PDFs then use Helvetica, as before)."""
+    global _fonts
+    with _fonts_lock:
+        if _fonts is None:
+            try:
+                fonts = {
+                    SANS: _register_family(SANS, {s: f"NotoSans-{s}.ttf" for s in
+                                                  ("Regular", "Bold", "Italic", "BoldItalic")}),
+                    MONO: _register_family(MONO, {s: f"NotoSansMono-{s}.ttf" for s in ("Regular", "Bold")}),
+                }
+                for script in SCRIPT_FONTS:
+                    fonts[f"DFX{script}"] = _register_family(
+                        f"DFX{script}", {s: f"NotoSans{script}-{s}.ttf" for s in ("Regular", "Bold")})
+                _fonts = fonts
+            except Exception:
+                log.exception("Could not load the PDF fonts in %s; PDFs fall back to Helvetica", FONT_DIR)
+                _fonts = {}
+        return _fonts
+
+
+_SPACE_RUN = re.compile(r"(\s+)")
+
+
+def _font_runs(text: str, base: str, fonts: dict) -> list[tuple[str, str]]:
+    """Split text into (family, text) runs, one font per word.
+
+    ReportLab shapes each whitespace-separated word with the font of its
+    first character, so a word must not mix fonts. A word the base family
+    can draw uses it; otherwise the first script family that has every
+    character of the word (the bundled script fonts include Latin digits
+    and punctuation, so "हिन्दी:" or "₹४२" stays whole). A word no single
+    font covers is split per character as a last resort."""
+    runs: list[list] = []
+    fallbacks = [f for f in fonts if f not in (SANS, MONO)]
+
+    def add(family: str, chunk: str):
+        if runs and runs[-1][0] == family:
+            runs[-1][1] += chunk
+        else:
+            runs.append([family, chunk])
+
+    for part in _SPACE_RUN.split(text):
+        if not part:
+            continue
+        cps = {ord(ch) for ch in part}
+        if part.isspace() or cps <= fonts[base]:
+            add(runs[-1][0] if runs and part.isspace() else base, part)
+            continue
+        family = next((f for f in fallbacks if cps <= fonts[f]), None)
+        if family:
+            add(family, part)
+            continue
+        for ch in part:  # mixed scripts in one word: best effort
+            cp = ord(ch)
+            add(base if cp in fonts[base] else next((f for f in fallbacks if cp in fonts[f]), base), ch)
+    return [(f, t) for f, t in runs]
+
+
+def _pdf_inline(spans, bold: bool = False) -> str:
+    """ReportLab paragraph markup for formatted spans (text is XML-escaped).
+    `bold`: the paragraph's own font is bold (headings, table headers)."""
     from xml.sax.saxutils import escape, quoteattr
+    fonts = pdf_fonts()
     out = []
     for sp in spans:
-        t = escape(sp.text)
+        if fonts:
+            base = MONO if sp.code else SANS
+            # A script font is named with its weight: <font face> would
+            # otherwise reset the bold of <b> or of a heading.
+            weight = "-Bold" if (bold or sp.bold) else ""
+            t = "".join(escape(run) if family == base else f'<font face="{family}{weight}">{escape(run)}</font>'
+                        for family, run in _font_runs(sp.text, base, fonts))
+        else:
+            t = escape(sp.text)
         if sp.code:
-            t = f'<font face="Courier">{t}</font>'
+            t = f'<font face="{MONO if fonts else "Courier"}">{t}</font>'
         if sp.bold:
             t = f"<b>{t}</b>"
         if sp.italic:
@@ -84,13 +195,18 @@ def _make_pdf(content: str, filename: str) -> str:
         topMargin=2.5 * cm, bottomMargin=2.5 * cm,
     )
     styles = getSampleStyleSheet()
+    # The bundled Unicode fonts, shaped (DFX-116); Helvetica if they failed to load.
+    fonts = pdf_fonts()
+    regular, bold = (SANS, f"{SANS}-Bold") if fonts else ("Helvetica", "Helvetica-Bold")
+    font = {"fontName": regular, "bulletFontName": regular, "shaping": 1 if fonts else 0}
+    heading_font = {**font, "fontName": bold}
     headings = {
-        1: ParagraphStyle("H1", parent=styles["Heading1"], fontSize=18, spaceBefore=6, spaceAfter=10),
-        2: ParagraphStyle("H2", parent=styles["Heading2"], fontSize=14, spaceBefore=10, spaceAfter=6),
-        3: ParagraphStyle("H3", parent=styles["Heading3"], fontSize=12, spaceBefore=8, spaceAfter=4),
-        4: ParagraphStyle("H4", parent=styles["Heading4"], fontSize=11, spaceBefore=6, spaceAfter=4),
+        1: ParagraphStyle("H1", parent=styles["Heading1"], fontSize=18, spaceBefore=6, spaceAfter=10, **heading_font),
+        2: ParagraphStyle("H2", parent=styles["Heading2"], fontSize=14, spaceBefore=10, spaceAfter=6, **heading_font),
+        3: ParagraphStyle("H3", parent=styles["Heading3"], fontSize=12, spaceBefore=8, spaceAfter=4, **heading_font),
+        4: ParagraphStyle("H4", parent=styles["Heading4"], fontSize=11, spaceBefore=6, spaceAfter=4, **heading_font),
     }
-    body = ParagraphStyle("Body", parent=styles["Normal"], fontSize=11, leading=16, spaceAfter=8)
+    body = ParagraphStyle("Body", parent=styles["Normal"], fontSize=11, leading=16, spaceAfter=8, **font)
     cell = ParagraphStyle("Cell", parent=body, fontSize=10, leading=13, spaceAfter=0)
 
     def list_style(level: int) -> ParagraphStyle:
@@ -100,7 +216,7 @@ def _make_pdf(content: str, filename: str) -> str:
     story, counters = [], {}
     for block in parse_markdown(content):
         if block.kind == "heading":
-            story.append(Paragraph(_pdf_inline(block.spans), headings[block.level]))
+            story.append(Paragraph(_pdf_inline(block.spans, bold=True), headings[block.level]))
         elif block.kind == "paragraph":
             story.append(Paragraph(_pdf_inline(block.spans), body))
         elif block.kind == "bullet":
@@ -115,7 +231,7 @@ def _make_pdf(content: str, filename: str) -> str:
             story.append(Paragraph(_pdf_inline(block.spans), list_style(block.level),
                                    bulletText=f"{counters[key]}."))
         elif block.kind == "table":
-            data = [[Paragraph(f"<b>{_pdf_inline(c)}</b>" if r == 0 else _pdf_inline(c), cell) for c in row]
+            data = [[Paragraph(f"<b>{_pdf_inline(c, bold=True)}</b>" if r == 0 else _pdf_inline(c), cell) for c in row]
                     for r, row in enumerate(block.rows)]
             ncols = len(block.rows[0])
             table = Table(data, colWidths=[doc.width / ncols] * ncols, repeatRows=1)
