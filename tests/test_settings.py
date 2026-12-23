@@ -105,21 +105,19 @@ class ModulesUseSettingsTest(unittest.TestCase):
             self.assertFalse(request_context.headers_allowed())
 
     def test_no_module_outside_core_settings_reads_the_environment(self):
+        """Only files tracked in git: local folders (a stray venv, data/)
+        are not the app's code."""
         import re
-        allowed = {"core/settings.py"}
+        tracked = subprocess.run(["git", "ls-files", "*.py"], cwd=ROOT, capture_output=True, text=True,
+                                 check=True).stdout.split()
+        self.assertIn("api.py", tracked)
         offenders = []
-        for dirpath, dirnames, filenames in os.walk(ROOT):
-            rel_dir = os.path.relpath(dirpath, ROOT)
-            if rel_dir.split(os.sep)[0] in (".venv", "frontend", "tests", "evals", ".git", "node_modules"):
-                dirnames[:] = []
+        for rel in tracked:
+            if rel == "core/settings.py" or rel.split("/")[0] in ("tests", "evals"):
                 continue
-            for name in filenames:
-                rel = os.path.normpath(os.path.join(rel_dir, name))
-                if not name.endswith(".py") or rel in allowed:
-                    continue
-                with open(os.path.join(dirpath, name)) as f:
-                    if re.search(r"os\.getenv\(|os\.environ(\.get\(|\[)", f.read()):
-                        offenders.append(rel)
+            with open(os.path.join(ROOT, rel)) as f:
+                if re.search(r"os\.getenv\(|os\.environ(\.get\(|\[)", f.read()):
+                    offenders.append(rel)
         self.assertEqual(offenders, [])
 
 
