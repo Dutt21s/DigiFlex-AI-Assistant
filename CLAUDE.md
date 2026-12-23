@@ -41,6 +41,12 @@ parser); `types.ts` (`ChatEvent` union lists every stream event: `token`, `statu
 `tool_call`, `skill_selected`, `reasoning_step`, `interrupt`, `done`, `error`);
 components in `frontend/src/components/`. Unknown event types are ignored.
 
+**Configuration and data:** settings come from `.env` in the repo root (keys and every
+variable are listed in README §1; never commit it). `chatbot.db` (all tables + the
+LangGraph checkpoints) and `faiss_index/` live in the folder the API runs from (the repo
+root). The FAISS index is one shared index; every chunk carries `workspace_id`,
+`user_id` and `file_id`, and searches filter on the current user.
+
 **Where things are heading (Sprint 2):** a tool registry in `core/tools/` (DFX-75)
 with one `ToolSpec` contract; DFX-133 creates `core/` and central settings.
 
