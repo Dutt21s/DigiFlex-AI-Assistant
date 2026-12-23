@@ -22,10 +22,20 @@ export interface ComposerFile {
   file?: File; // kept for retry
 }
 
+/** A tool call inside a running skill (DFX-115/DFX-121). */
+export interface ReasoningStep {
+  tool_call_id: string;
+  index: number;
+  tool: string;
+  summary: string;
+  status: "running" | "done" | "error" | "blocked";
+}
+
 export interface Message {
   role: Role;
   content: string;
   attachments?: Attachment[];
+  steps?: ReasoningStep[]; // a skill's tool steps, this session only (not stored)
 }
 
 export interface ThreadSummary {
@@ -137,9 +147,8 @@ export type ChatEvent =
   | { type: "status"; text: string }
   | { type: "tool_call"; tool_name: string; tool_args?: Record<string, any> }
   | { type: "skill_selected"; skill_id: string; skill_name: string; confidence: number | null; trigger: string | null }
-  // A tool call inside a running skill (DFX-115), for the future reasoning-steps view; not shown yet.
-  | { type: "reasoning_step"; skill_id: string; tool_call_id: string; index: number; tool: string; summary: string;
-      status: "running" | "done" | "error" | "blocked" }
+  // A tool call inside a running skill (DFX-115), shown live by SkillSteps (DFX-121).
+  | ({ type: "reasoning_step"; skill_id: string } & ReasoningStep)
   | { type: "interrupt"; tool_calls: PendingToolCall[]; tool_name: string; tool_args: Record<string, any> }
   | { type: "done"; full_text: string; title: string | null }
   | { type: "error"; message: string };
