@@ -13,7 +13,8 @@ import { FileViewerDrawer } from "./components/FileViewerDrawer";
 import { ToolsDialog } from "./components/ToolsDialog";
 import SkillsWorkspace from "./components/skills/SkillsWorkspace";
 import { AgentPanel, EMPTY_ACTIVITY } from "./components/AgentPanel";
-import type { Attachment, ComposerFile, DocumentItem, Message, PendingApproval, ThreadActivity, ThreadSummary, ToolDecision } from "./types";
+import { LiveSkillSteps, SkillStepsSummary, upsertStep } from "./components/SkillSteps";
+import type { Attachment, ComposerFile, DocumentItem, Message, PendingApproval, ReasoningStep, ThreadActivity, ThreadSummary, ToolDecision } from "./types";
 import * as Dialog from "@radix-ui/react-dialog";
 import { ArrowUp, Menu, PanelRight, Sparkles } from "lucide-react";
 
@@ -36,6 +37,9 @@ function AppInner() {
   const [narrowActivity, setNarrowActivity] = useState(false);
   const [messages, setMessages] = useState<Message[]>([]);
   const [streamingText, setStreamingText] = useState("");
+  // The running skill's tool steps (DFX-121); moved onto the answer when it's done.
+  const [liveSteps, setLiveSteps] = useState<ReasoningStep[]>([]);
+  const liveStepsRef = useRef<ReasoningStep[]>([]);
   const [status, setStatus] = useState<string | null>(null);
   const [selectedSkill, setSelectedSkill] = useState<string | null>(null);
   const [pendingApproval, setPendingApproval] = useState<PendingApproval | null>(null);
@@ -149,6 +153,15 @@ function AppInner() {
   async function runStream(gen: AsyncGenerator<any>, threadId: string) {
     setBusy(true);
     setStreamingText("");
+    liveStepsRef.current = [];
+    setLiveSteps([]);
+    // The steps so far, kept on the answer (or error) they led to.
+    const takeSteps = () => {
+      const steps = liveStepsRef.current;
+      liveStepsRef.current = [];
+      setLiveSteps([]);
+      return steps.length ? { steps } : {};
+    };
     setStatus("Thinking...");
     setSelectedSkill(null);
     try {
@@ -158,6 +171,13 @@ function AppInner() {
           setStatus(null);
         } else if (evt.type === "status") {
           setStatus(evt.text);
+        } else if (evt.type === "reasoning_step") {
+          if (openThreadRef.current === threadId) {
+            liveStepsRef.current = upsertStep(liveStepsRef.current, {
+              tool_call_id: evt.tool_call_id, index: evt.index, tool: evt.tool, summary: evt.summary, status: evt.status,
+            });
+            setLiveSteps(liveStepsRef.current);
+          }
         } else if (evt.type === "skill_selected" && typeof evt.skill_name === "string") {
           setSelectedSkill(evt.skill_name);
           if (openThreadRef.current === threadId)
@@ -167,18 +187,21 @@ function AppInner() {
           refreshActivity(threadId);
           setStatus(null);
         } else if (evt.type === "done") {
-          setMessages((m) => [...m, { role: "assistant", content: evt.full_text }]);
+          const steps = takeSteps();
+          setMessages((m) => [...m, { role: "assistant", content: evt.full_text, ...steps }]);
           setStreamingText("");
           setStatus(null);
           if (evt.title) refreshThreads();
         } else if (evt.type === "error") {
-          setMessages((m) => [...m, { role: "assistant", content: `⚠️ Something went wrong: ${evt.message}` }]);
+          const steps = takeSteps();
+          setMessages((m) => [...m, { role: "assistant", content: `⚠️ Something went wrong: ${evt.message}`, ...steps }]);
           setStreamingText("");
           setStatus(null);
         }
       }
     } catch (error) {
-      setMessages((m) => [...m, { role: "assistant", content: error instanceof Error ? error.message : "The request failed. Please try again." }]);
+      const steps = takeSteps();
+      setMessages((m) => [...m, { role: "assistant", content: error instanceof Error ? error.message : "The request failed. Please try again.", ...steps }]);
       setStatus(null);
       setStreamingText("");
     } finally {
@@ -218,6 +241,8 @@ function AppInner() {
     setPendingApproval(null);
     setStreamingText("");
     setStatus(null);
+    liveStepsRef.current = [];
+    setLiveSteps([]);
     const [msgs, approval] = await Promise.all([
       api.getThreadMessages(id),
       api.getThreadApproval(id).catch(() => null),
@@ -238,6 +263,8 @@ function AppInner() {
     setPendingApproval(null);
     setStreamingText("");
     setStatus(null);
+    liveStepsRef.current = [];
+    setLiveSteps([]);
   }
 
   async function deleteThreadHandler(id: string) {
@@ -662,18 +689,21 @@ function AppInner() {
                     <UserMessage key={i} message={m} onOpenFile={openAttachment} />
                   ) : (
                     <div key={i} className="chat-message assistant">
+                      {m.steps && <SkillStepsSummary steps={m.steps} />}
                       <AssistantMessage text={m.content} documents={documents} />
                     </div>
                   ),
                 )}
-                {streamingText && (
-                  <div className="chat-message assistant">
-                    <AssistantMessage text={streamingText} documents={documents} />
-                  </div>
-                )}
                 {status && !pendingApproval && (
                   <div className="status-line" role="status">
                     {status === "Thinking..." ? "🤔" : status.startsWith("Running skill") ? <><Sparkles size={13} /> {status}</> : "🔎 " + status}
+                  </div>
+                )}
+                {/* The running skill's tool steps, under "Running skill…" (DFX-121). */}
+                {busy && <LiveSkillSteps steps={liveSteps} />}
+                {streamingText && (
+                  <div className="chat-message assistant">
+                    <AssistantMessage text={streamingText} documents={documents} />
                   </div>
                 )}
                 {pendingApproval && <ApprovalCard approval={pendingApproval} onDecide={decideApproval} />}

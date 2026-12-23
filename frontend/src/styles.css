@@ -1961,3 +1961,22 @@ a.activity-item-title:hover { text-decoration: underline; }
   .space-item-actions { width: 100%; justify-content: flex-end; }
   .space-btn-label { display: none; }
 }
+
+/* ── Skill steps: a skill's tool calls (DFX-121) ───────────────────────── */
+.skill-steps { align-self: flex-start; max-width: 100%; font-size: 13px; color: var(--muted); }
+.skill-steps-live { padding: 2px 4px; }
+.skill-steps-list { list-style: none; margin: 0; padding: 0; display: flex; flex-direction: column; gap: 3px; }
+.skill-step { display: flex; align-items: flex-start; gap: 6px; min-width: 0; }
+.skill-step > svg { flex: none; margin-top: 2px; }
+.skill-step-text { display: flex; gap: 6px; min-width: 0; }
+.skill-step-tool { font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 12px; color: var(--text, inherit); flex: none; }
+.skill-step-summary { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; min-width: 0; }
+.skill-step-done > svg { color: #2f7d32; }
+.skill-step-error > svg, .skill-step-blocked > svg { color: var(--danger); }
+.skill-step-blocked .skill-step-tool { text-decoration: line-through; }
+.skill-step-spin { animation: attachment-spin 1s linear infinite; }
+.skill-steps-done { margin: 0 0 6px; }
+.skill-steps-done > summary { cursor: pointer; width: fit-content; padding: 2px 0; }
+.skill-steps-done > summary:focus-visible { outline: 2px solid currentColor; outline-offset: 2px; border-radius: 4px; }
+.skill-steps-done .skill-steps-list { margin-top: 4px; padding-left: 4px; }
+@media (prefers-reduced-motion: reduce) { .skill-step-spin { animation: none; } }
