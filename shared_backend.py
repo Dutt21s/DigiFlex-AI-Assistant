@@ -1,3 +1,4 @@
+from typing import Literal
 from langchain_core.tools import tool
 from langchain_core.runnables import RunnableConfig
 import attachments
@@ -260,6 +261,13 @@ def load_attachment_text(attachment) -> str | None:
     return extract_backend.markdown_for(path)
 
 
+def space_file_names() -> list[str]:
+    """Names of the current user's Space files (DFX-120)."""
+    from documents_backend import list_documents  # documents_backend imports this module
+
+    return [d["filename"] for d in list_documents()]
+
+
 def clear_documents():
     global vectorstore
     with _index_lock:
@@ -302,12 +310,19 @@ def _resolve_scope(entries: list[dict]) -> tuple[list[str], list[str]]:
 
 
 @tool
-def retrieve_documents(query: str, config: RunnableConfig) -> str:
+def retrieve_documents(query: str, config: RunnableConfig,
+                       scope: Literal["attached", "space"] = "attached") -> str:
     """Search the user's uploaded documents (PDF, Word, Excel, PowerPoint,
     images, text files, etc.) for information relevant to the query. Use
     this whenever the question could relate to something the user uploaded.
-    In a conversation with attached files it searches only those files."""
-    scope = attachments.scoped_files(config)
+    In a conversation with attached files it searches only those files;
+    pass scope="space" to search all of the user's Space instead, but only
+    when the user explicitly asks for that or names a file that is not
+    attached."""
+    attached = attachments.scoped_files(config)
+    # Attached files first; all of Space only on the user's request (DFX-120).
+    whole_space = bool(attached) and scope == "space"
+    scope = None if whole_space else attached
     gone_note = ""
     file_ids = None
     if scope:
@@ -326,10 +341,20 @@ def retrieve_documents(query: str, config: RunnableConfig) -> str:
         if scope:
             return ("Nothing relevant was found in the attached files ("
                     + ", ".join(e["filename"] for e in scope) + "). Tell the user the attached files don't cover "
-                    "this; do not answer from other files." + gone_note)
+                    "this; do not answer from other files. Only if the user asked about their Space or "
+                    "named a file that is not attached, search again with scope=\"space\"." + gone_note)
         return "No relevant information found in the uploaded documents."
 
     formatted = []
+    if whole_space:
+        names = {e["filename"] for e in attached}
+        others = sorted({d.metadata.get("source", "unknown") for d in results} - names)
+        formatted.append(
+            "Searched all of the user's Space, as they asked. "
+            + (f"Files that are not attached to this conversation: {', '.join(others)}. "
+               "Say in the answer that these came from their Space." if others
+               else "Only the attached files matched.")
+        )
     for doc in results:
         source = doc.metadata.get("source", "unknown")
         citation_tag = f"(📄 {source})"

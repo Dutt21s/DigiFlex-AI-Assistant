@@ -1,5 +1,6 @@
 """
-Eval: an attached file wins over other files in Space (DFX-99).
+Eval: an attached file wins over other files in Space (DFX-99), and the
+rest of Space is searched only when the user asks for it (DFX-120).
 
 Runs the real chat graph and the real model (OPENAI_API_KEY from .env) in a
 temporary folder, so the project's own chats, Space and index are never
@@ -101,6 +102,17 @@ CASES = [
         Turn("what is the total of the Amount column in the Jan sheet?", [SHEET],
              must_include_any=[["1,500", "1500"]],
              must_not_include=["Jane Doe"]),
+    ]),
+    # DFX-120: attached files first, all of Space only when the user asks.
+    Case("asking to check Space reaches other files, and says where from", [
+        Turn("what is this claim about?", [CLAIM], must_include_any=[["claim", "Claim"]],
+             must_not_include=["Jane Doe"]),
+        Turn("also search the other files in my Space: what salary does the person in my resume expect?",
+             must_include_any=[["95,000", "95000", "95k", "95K"], [f"(📄 {RESUME})"]]),
+    ]),
+    Case("naming a file that isn't attached reaches it", [
+        Turn(f"what salary expectation is written in {RESUME}?", [CLAIM],
+             must_include_any=[["95,000", "95000", "95k", "95K"]]),
     ]),
     Case("unnamed file request uses the attachment, not 'search Space'", [
         Turn("summarise it", [STORY],

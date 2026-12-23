@@ -1649,6 +1649,16 @@ class SkillAttachmentTest(unittest.TestCase):
         self.assertEqual(self.searches[0][1], [{"file_id": "f2", "filename": "big.pdf"},
                                                {"file_id": None, "filename": "handbook.pdf"}])
 
+    def test_a_named_space_file_that_is_not_attached_is_pointed_out(self):
+        """DFX-120: as in chat, so the skill can search all of Space for it."""
+        files = [{"file_id": "f1", "filename": "sales.csv"}]
+        with mock.patch.object(skills, "space_file_names", return_value=["sales.csv", "targets.xlsx"]):
+            skills.execute_skill("content-writing", "compare with targets.xlsx", "t-files",
+                                 attached_files=files, message_attachments=files)
+        system = self.sent[0][0].content
+        self.assertIn("latest message names targets.xlsx, which is in their Space but not attached", system)
+        self.assertIn('scope="space"', system)
+
     def test_without_attachments_nothing_changes(self):
         skills.execute_skill("content-writing", "write a post", "t")
         self.assertEqual(self.bound, [])  # no tools granted

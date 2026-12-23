@@ -12,7 +12,8 @@ only (the stored message is unchanged):
   header, within INLINE_MAX_TOKENS per message;
 * a larger file, or one past that budget, is named in a note telling the
   model to use retrieve_documents, which in a thread with attachments
-  searches only the attached files (see scope_config).
+  searches only the attached files (see scope_config) unless the user asks
+  to search their whole Space: then the model passes scope="space" (DFX-120).
 
 Files are identified by file_id, never by name (DFX-118): if the attached
 file was deleted and another file with the same name uploaded, the chat says
@@ -125,11 +126,27 @@ def expand_messages(messages: list[BaseMessage], load_text: TextLoader, max_toke
     return [expand_message(m, load_text, max_tokens) if attachments_of(m) else m for m in messages]
 
 
-def system_prompt_section(files: list[dict]) -> str:
-    """Instructions added to the system prompt when the thread has attachments."""
+def mentioned_space_files(text: str, attached: list[dict], space_names: Iterable[str]) -> list[str]:
+    """Space files the message names (whole file name, any case) that are
+    not attached to the conversation (DFX-120)."""
+    low = (text or "").lower()
+    attached_names = {a["filename"].lower() for a in attached}
+    return [n for n in space_names
+            if len(n) >= 5 and n.lower() not in attached_names and n.lower() in low]
+
+
+def system_prompt_section(files: list[dict], mentioned: Iterable[str] = ()) -> str:
+    """Instructions added to the system prompt when the thread has attachments.
+    `mentioned`: Space files the latest message names that aren't attached."""
     if not files:
         return ""
     names = ", ".join(f['filename'] for f in files)
+    mentioned = list(mentioned)
+    hint = (
+        f"The user's latest message names {', '.join(mentioned)}, which "
+        f"{'is' if len(mentioned) == 1 else 'are'} in their Space but not attached: "
+        "call retrieve_documents with scope=\"space\" to read it before answering.\n"
+    ) if mentioned else ""
     return (
         f"ATTACHED FILES — the user attached these files to this conversation: {names}. "
         "When the user asks about 'the file', 'this document' or similar, they mean "
@@ -137,7 +154,15 @@ def system_prompt_section(files: list[dict]) -> str:
         "user's message where it fits; otherwise use retrieve_documents, which in this "
         "conversation searches only the attached files. Cite them with the tag given "
         "for each file. If the answer is not in the attached files, say so plainly — "
-        "never answer from other files in the user's Space instead.\n\n"
+        "never answer from other files in the user's Space on your own.\n"
+        "SPACE ON REQUEST — only when the user explicitly asks you to look beyond the "
+        "attached files (e.g. 'also check my Space', 'search all my files', 'what do my "
+        "other documents say') or names a file that is not attached, call "
+        "retrieve_documents with scope=\"space\" to search all of their Space. A file "
+        "name the user mentions that is not in the attached list above counts as such a "
+        "request: search with scope=\"space\" before saying you can't see it. Then "
+        "say which files the answer came from, and keep citing each with its tag.\n"
+        + hint + "\n"
     )
 
 
