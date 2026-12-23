@@ -61,13 +61,18 @@ def web_search(query: str) -> str:
 
 RETRIEVE_SCOPES: list = []  # the attached-file scope each retrieve_documents run saw (DFX-99)
 ATTACHMENT_TEXTS: dict = {}  # filename -> extracted text for attached files
+SPACE_NAMES: list = []  # names of the Space files (DFX-120)
+
+
+RETRIEVE_REQUESTS: list = []  # the scope argument the model passed (DFX-120)
 
 
 @tool
-def retrieve_documents(query: str, config: RunnableConfig) -> str:
+def retrieve_documents(query: str, config: RunnableConfig, scope: str = "attached") -> str:
     """Search uploaded documents."""
     TOOL_RUNS.append(("retrieve_documents", {"query": query}))
     RETRIEVE_SCOPES.append(((config or {}).get("configurable") or {}).get("attached_files"))
+    RETRIEVE_REQUESTS.append(scope)
     return f"docs for {query}"
 
 
@@ -88,6 +93,7 @@ def _install_stubs():
     shared.search_tool = web_search
     shared.retrieve_documents = retrieve_documents
     shared.load_attachment_text = lambda a: ATTACHMENT_TEXTS.get(a if isinstance(a, str) else a["filename"])
+    shared.space_file_names = lambda: list(SPACE_NAMES)
     sys.modules["shared_backend"] = shared
 
     fg = types.ModuleType("file_gen_backend")

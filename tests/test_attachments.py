@@ -104,6 +104,13 @@ class AttachmentHelpersTest(unittest.TestCase):
         self.assertIn("never answer from other files", section)
         self.assertIn("say so plainly", section)
 
+    def test_mentioned_space_files(self):
+        names = [DOCX["filename"], "resume.pdf", "Leave Policy.docx", "a.md"]
+        self.assertEqual(att.mentioned_space_files("check RESUME.PDF and leave policy.docx please", [DOCX], names),
+                         ["resume.pdf", "Leave Policy.docx"])
+        self.assertEqual(att.mentioned_space_files(f"about {DOCX['filename']}", [DOCX], names), [])
+        self.assertEqual(att.mentioned_space_files("see a.md", [DOCX], names), [])  # too short to trust
+
     def test_scope_config(self):
         base = {"configurable": {"thread_id": "t"}}
         self.assertIs(att.scope_config(base, [human("q")]), base)
@@ -121,6 +128,8 @@ class GraphAttachmentTest(unittest.TestCase):
         harness.reset_policy_tables()
         harness.TOOL_RUNS.clear()
         harness.RETRIEVE_SCOPES.clear()
+        harness.RETRIEVE_REQUESTS.clear()
+        harness.SPACE_NAMES[:] = [DOCX["filename"], "resume.pdf", "Leave Policy.docx"]
         harness.ATTACHMENT_TEXTS.clear()
         harness.ATTACHMENT_TEXTS[DOCX["filename"]] = DOCX_TEXT
         FAKE_LLM.script.clear()
@@ -153,6 +162,36 @@ class GraphAttachmentTest(unittest.TestCase):
         self.send(human("what is the policy number?", DOCX),
                   AIMessage(content="", tool_calls=[call("retrieve_documents", {"query": "policy number"})]))
         self.assertEqual(harness.RETRIEVE_SCOPES, [[DOCX]])
+
+    def test_system_prompt_offers_space_only_on_request(self):
+        """DFX-120: attached files first; all of Space only when asked."""
+        self.send(human("analyse the file", DOCX))
+        system = self.sent()[0].content
+        self.assertIn("never answer from other files in the user's Space on your own", system)
+        self.assertIn('scope="space"', system)
+        self.assertIn("only when the user explicitly asks", system)
+
+    def test_a_normal_question_searches_the_attachments(self):
+        self.send(human("when was the damage?", DOCX),
+                  AIMessage(content="", tool_calls=[call("retrieve_documents", {"query": "damage date"})]))
+        self.assertEqual(harness.RETRIEVE_REQUESTS, ["attached"])
+        self.assertEqual(harness.RETRIEVE_SCOPES, [[DOCX]])
+
+    def test_naming_a_space_file_that_is_not_attached_is_pointed_out(self):
+        self.send(human("what does resume.pdf say about salary?", DOCX))
+        system = self.sent()[0].content
+        self.assertIn("latest message names resume.pdf, which is in their Space but not attached", system)
+
+    def test_no_hint_when_only_attached_files_are_named(self):
+        self.send(human(f"summarise {DOCX['filename']}", DOCX))
+        self.assertNotIn("latest message names", self.sent()[0].content)
+
+    def test_asking_for_space_reaches_the_tool(self):
+        self.send(human("analyse the file", DOCX))
+        self.send(human("also check my Space for the leave policy"),
+                  AIMessage(content="", tool_calls=[call("retrieve_documents",
+                                                         {"query": "leave policy", "scope": "space"})]))
+        self.assertEqual(harness.RETRIEVE_REQUESTS, ["space"])
 
     def test_follow_up_keeps_using_the_attachment(self):
         self.send(human("analyse the file", DOCX))
@@ -253,6 +292,27 @@ class ScopedSearchTest(unittest.TestCase):
             out = self.shared.retrieve_documents.invoke({"query": "analyse the documents"}, cfg)
         self.assertIn(f"(📄 {DOCX['filename']})", out)
         self.assertNotIn("resume.pdf", out)
+
+    def test_space_scope_searches_everything_and_names_the_other_files(self):
+        """DFX-120: with scope="space" the resume (not attached) is searched
+        too, and the result says it is not an attached file."""
+        cfg = {"configurable": {"attached_files": [DOCX]}}
+        out = self.shared.retrieve_documents.invoke({"query": "Jane Doe resume skills", "scope": "space"}, cfg)
+        self.assertIn("(📄 resume.pdf)", out)
+        self.assertIn("Searched all of the user's Space, as they asked", out)
+        self.assertIn("not attached to this conversation: resume.pdf", out)
+
+    def test_default_scope_stays_on_the_attachments(self):
+        cfg = {"configurable": {"attached_files": [DOCX]}}
+        with self._scope([DOCX["file_id"]]):
+            out = self.shared.retrieve_documents.invoke({"query": "Jane Doe resume skills"}, cfg)
+        self.assertNotIn("resume.pdf", out)
+        self.assertNotIn("Searched all", out)
+
+    def test_space_scope_without_attachments_is_a_plain_search(self):
+        out = self.shared.retrieve_documents.invoke({"query": "Jane Doe resume", "scope": "space"}, {})
+        self.assertIn("(📄 resume.pdf)", out)
+        self.assertNotIn("Searched all", out)
 
     def test_tool_says_when_attached_files_have_nothing(self):
         cfg = {"configurable": {"attached_files": [{"file_id": "d" * 32, "filename": "empty.docx"}]}}

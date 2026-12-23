@@ -10,7 +10,7 @@ import re
 import sqlite3
 import threading
 
-from shared_backend import llm, title_llm, search_tool, retrieve_documents, load_attachment_text
+from shared_backend import llm, title_llm, search_tool, retrieve_documents, load_attachment_text, space_file_names
 from file_gen_backend import generate_file
 import skills_backend
 import skill_routing
@@ -52,7 +52,7 @@ def active_tools() -> list:
     return tool_policy_backend.allowed_tools(tools)
 
 
-def build_system_prompt(enabled_tools=None, attached_files=None) -> SystemMessage:
+def build_system_prompt(enabled_tools=None, attached_files=None, mentioned_files=()) -> SystemMessage:
     today = datetime.now().strftime("%A, %B %d, %Y")
     enabled = enabled_tools if enabled_tools is not None else active_tools()
     names = [t.name for t in enabled]
@@ -88,7 +88,7 @@ def build_system_prompt(enabled_tools=None, attached_files=None) -> SystemMessag
         "again later in the answer, copy its tag again at that point too. "
         "Do not add a separate 'Sources' section — the inline copied tags "
         "are the only citations needed.\n\n"
-        + attachments.system_prompt_section(attached_files or []) +
+        + attachments.system_prompt_section(attached_files or [], mentioned_files) +
         "Beyond citations: reason first about whether a tool is actually "
         "needed — use one only when it would meaningfully improve "
         "accuracy, otherwise answer directly."
@@ -177,7 +177,18 @@ def prepare_model_input(messages, enabled_tools) -> list[BaseMessage]:
     tool results capped with a [truncated] marker, the latest human message
     and its tool-call/tool-result pairs always kept. Files attached to a
     message are inlined or named for the model (DFX-99)."""
-    system = build_system_prompt(enabled_tools, attachments.thread_attachments(messages))
+    attached = attachments.thread_attachments(messages)
+    mentioned = []
+    if attached:
+        # A Space file the user names but didn't attach: say so, so the model
+        # searches all of Space for it (DFX-120).
+        last = next((m for m in reversed(messages) if isinstance(m, HumanMessage)), None)
+        text = last.content if last is not None and isinstance(last.content, str) else ""
+        try:
+            mentioned = attachments.mentioned_space_files(text, attached, space_file_names())
+        except Exception:
+            logging.getLogger(__name__).warning("Could not list Space files for this turn", exc_info=True)
+    system = build_system_prompt(enabled_tools, attached, mentioned)
     history = context_backend.build_model_input(
         attachments.expand_messages(messages, load_attachment_text),
         max_tokens=context_backend.history_max_tokens(getattr(llm, "model_name", None)),

@@ -20,6 +20,7 @@ row and bumps `skills.current_version` — a skill that's mid-execution
 always runs off the snapshot captured at publish time, never off a draft
 edit made after routing already happened.
 """
+import logging
 import os
 import re
 import json
@@ -35,7 +36,8 @@ import yaml
 from pydantic import BaseModel, Field, ValidationError
 from langchain_core.messages import AIMessage, HumanMessage, SystemMessage, ToolMessage
 
-from shared_backend import llm, embeddings, search_tool, retrieve_documents, analyze_data, load_attachment_text
+from shared_backend import (llm, embeddings, search_tool, retrieve_documents, analyze_data, load_attachment_text,
+                            space_file_names)
 import attachments
 import context_backend
 import tool_policy_backend
@@ -739,7 +741,14 @@ def execute_skill(skill_id: str, user_input: str, thread_id: str = "",
         )
         tool_map = {t.name: t for t in bound_tools}
 
-        system_text = attachments.system_prompt_section(attached_files) + body
+        # A Space file the user names but didn't attach is pointed out, as in chat (DFX-120).
+        mentioned = []
+        if attached_files:
+            try:
+                mentioned = attachments.mentioned_space_files(user_input, attached_files, space_file_names())
+            except Exception:
+                logging.getLogger(__name__).warning("Could not list Space files for this skill run", exc_info=True)
+        system_text = attachments.system_prompt_section(attached_files, mentioned) + body
         if knowledge_sources:
             system_text += (
                 "\n\nYou have access to these specific uploaded files via "
