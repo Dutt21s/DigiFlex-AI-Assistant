@@ -32,19 +32,34 @@ MAX_UPLOAD_MB=50
 
 ### 2. Python backend
 
-```bash
-python -m venv .venv
-source .venv/bin/activate        # .venv\Scripts\activate on Windows
+Python 3.14 and [uv](https://docs.astral.sh/uv/). Dependencies live in
+`pyproject.toml` (the single source of truth) and are pinned in `uv.lock`:
 
-pip install -r requirements.txt
-pip install fastapi "uvicorn[standard]" python-multipart   # HTTP layer deps
+```bash
+uv sync                          # creates .venv with everything the API needs
+uv sync --extra streamlit        # also the legacy Streamlit UI (step 4)
 ```
+
+OCR of scanned PDFs and images needs the Tesseract binary
+(`brew install tesseract`, or `apt install tesseract-ocr`).
 
 Run the API:
 
 ```bash
-uvicorn api:app --reload --port 8000
+uv run uvicorn api:app --reload --port 8000
 ```
+
+Without uv: `python -m venv .venv && .venv/bin/pip install -r requirements.txt`.
+`requirements.txt` is generated from the lock — don't edit it by hand.
+
+**Changing dependencies:** `uv add <package>` (or edit `pyproject.toml`
+and run `uv lock`), then regenerate `requirements.txt`:
+
+```bash
+uv export --frozen --no-hashes --no-dev --no-emit-project --format requirements-txt -o requirements.txt
+```
+
+Commit `pyproject.toml`, `uv.lock` and `requirements.txt` together.
 
 ### 3. React frontend
 
@@ -65,7 +80,8 @@ Kept as a working fallback. It shares the same `chatbot.db` and
 alongside it.
 
 ```bash
-streamlit run streamlit_frontend.py
+uv sync --extra streamlit
+uv run streamlit run streamlit_frontend.py
 ```
 
 ---
@@ -73,10 +89,10 @@ streamlit run streamlit_frontend.py
 ## Tests and evals
 
 ```bash
-.venv/bin/python -m unittest discover -s tests      # backend unit tests (no network)
+uv run python -m unittest discover -s tests         # backend unit tests (no network); pytest works too
 cd frontend && npm run test:e2e                      # Playwright: mocked backend, plus the real
                                                      # backend with a fake model (tests/e2e_server.py)
-.venv/bin/python evals/attached_files_eval.py -v     # real model; needs OPENAI_API_KEY
+uv run python evals/attached_files_eval.py -v      # real model; needs OPENAI_API_KEY
 ```
 
 The eval runs in a temporary folder, so it never touches your chats or Space.
