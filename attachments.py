@@ -23,12 +23,13 @@ before DFX-99 carry only a name and are looked up by it.
 This module only needs langchain_core; the text loader is passed in, so it
 can be tested without the embeddings model or the Space registry.
 """
-import os
 from typing import Callable, Iterable, Optional
 
 from langchain_core.messages import BaseMessage, HumanMessage
 
-INLINE_MAX_TOKENS = int(os.getenv("ATTACHMENT_INLINE_MAX_TOKENS", "15000") or 15000)
+from core.settings import get_settings
+
+INLINE_MAX_TOKENS = get_settings().attachment_inline_max_tokens  # ATTACHMENT_INLINE_MAX_TOKENS
 CHARS_PER_TOKEN = 4  # same approximation as context_backend
 MAX_ATTACHMENTS_PER_MESSAGE = 10
 SCOPE_KEY = "attached_files"

@@ -1,5 +1,4 @@
 import html as _html
-import os
 import re
 import uuid
 import time
@@ -9,6 +8,7 @@ import tempfile
 from collections import Counter, defaultdict
 from datetime import datetime, timezone
 from dotenv import load_dotenv
+from core.settings import get_settings
 from typing import List
 from pydantic import BaseModel, Field
 from langchain_core.documents import Document
@@ -23,11 +23,12 @@ import request_context
 
 load_dotenv()
 
-NEO4J_URI = os.getenv("NEO4J_URI")
-NEO4J_USERNAME = os.getenv("NEO4J_USERNAME")
-NEO4J_PASSWORD = os.getenv("NEO4J_PASSWORD")
-NEO4J_DATABASE = os.getenv("NEO4J_DATABASE", "neo4j")
-OPENAI_API_KEY = os.getenv("OPENAI_API_KEY")
+_settings = get_settings()  # read after load_dotenv() above (DFX-133)
+NEO4J_URI = _settings.neo4j_uri
+NEO4J_USERNAME = _settings.neo4j_username
+NEO4J_PASSWORD = _settings.neo4j_password
+NEO4J_DATABASE = _settings.neo4j_database
+OPENAI_API_KEY = _settings.openai_api_key
 
 if OPENAI_API_KEY:
     _kg_llm = ChatOpenAI(model="gpt-4.1-mini", max_tokens=4000, temperature=0)

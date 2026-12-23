@@ -14,9 +14,11 @@ import re
 import unicodedata
 from pathlib import Path
 
+from core.settings import DEFAULT_MAX_UPLOAD_MB as _DEFAULT_MB, get_settings
+
 from shared_backend import LOADER_MAP
 
-DEFAULT_MAX_UPLOAD_MB = 50
+DEFAULT_MAX_UPLOAD_MB = int(_DEFAULT_MB)
 _CTRL = re.compile(r"[\x00-\x1f\x7f]")
 
 
@@ -91,11 +93,5 @@ def stored_path_inside(base, stored_path) -> bool:
 
 
 def max_upload_bytes() -> int:
-    raw = os.getenv("MAX_UPLOAD_MB", "").strip()
-    try:
-        mb = float(raw) if raw else DEFAULT_MAX_UPLOAD_MB
-    except ValueError:
-        mb = DEFAULT_MAX_UPLOAD_MB
-    if mb <= 0:
-        mb = DEFAULT_MAX_UPLOAD_MB
-    return int(mb * 1024 * 1024)
+    """MAX_UPLOAD_MB in bytes (core.settings, DFX-133)."""
+    return get_settings().max_upload_bytes
