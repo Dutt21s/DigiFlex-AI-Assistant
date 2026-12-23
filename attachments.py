@@ -14,6 +14,11 @@ only (the stored message is unchanged):
   model to use retrieve_documents, which in a thread with attachments
   searches only the attached files (see scope_config).
 
+Files are identified by file_id, never by name (DFX-118): if the attached
+file was deleted and another file with the same name uploaded, the chat says
+the file is no longer in Space instead of using the new one. Messages from
+before DFX-99 carry only a name and are looked up by it.
+
 This module only needs langchain_core; the text loader is passed in, so it
 can be tested without the embeddings model or the Space registry.
 """
@@ -27,7 +32,9 @@ CHARS_PER_TOKEN = 4  # same approximation as context_backend
 MAX_ATTACHMENTS_PER_MESSAGE = 10
 SCOPE_KEY = "attached_files"
 
-TextLoader = Callable[[str], Optional[str]]
+# Given an attachment ({"file_id", "filename"}), its text, or None if it is
+# no longer in Space.
+TextLoader = Callable[[dict], Optional[str]]
 
 
 def attachments_of(message: BaseMessage) -> list[dict]:
@@ -44,10 +51,17 @@ def thread_attachments(messages: Iterable[BaseMessage]) -> list[dict]:
     seen, out = set(), []
     for m in messages:
         for a in attachments_of(m):
-            if a["filename"] not in seen:
-                seen.add(a["filename"])
+            key = a.get("file_id") or a["filename"]
+            if key not in seen:
+                seen.add(key)
                 out.append(a)
     return out
+
+
+def scope_entry(a: dict) -> dict:
+    """What retrieve_documents is limited to for one file: its file_id
+    (None for a pre-DFX-99 message, matched by name) and its name."""
+    return {"file_id": a.get("file_id") or None, "filename": a["filename"]}
 
 
 def citation_tag(filename: str) -> str:
@@ -76,7 +90,7 @@ def expand_message(message: HumanMessage, load_text: TextLoader, max_tokens: int
     for a in files:
         name = a["filename"]
         try:
-            text = load_text(name)
+            text = load_text(a)
         except Exception:
             text = None
         if text is None or not text.strip():
@@ -133,11 +147,14 @@ def scope_config(config: dict, messages: Iterable[BaseMessage]) -> dict:
     files = thread_attachments(messages)
     if not files:
         return config
-    configurable = {**(config.get("configurable") or {}), SCOPE_KEY: [f["filename"] for f in files]}
+    configurable = {**(config.get("configurable") or {}), SCOPE_KEY: [scope_entry(f) for f in files]}
     return {**config, "configurable": configurable}
 
 
-def scoped_files(config: Optional[dict]) -> Optional[list[str]]:
-    """Filenames retrieve_documents is limited to, or None for all of Space."""
+def scoped_files(config: Optional[dict]) -> Optional[list[dict]]:
+    """The files retrieve_documents is limited to, as {"file_id", "filename"}
+    (file_id None: look the name up), or None for all of Space."""
     files = ((config or {}).get("configurable") or {}).get(SCOPE_KEY)
-    return list(files) if files else None
+    if not files:
+        return None
+    return [f if isinstance(f, dict) else {"file_id": None, "filename": f} for f in files]

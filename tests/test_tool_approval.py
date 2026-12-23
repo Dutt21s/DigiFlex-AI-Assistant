@@ -87,7 +87,7 @@ def _install_stubs():
     shared.title_llm = FAKE_LLM
     shared.search_tool = web_search
     shared.retrieve_documents = retrieve_documents
-    shared.load_attachment_text = lambda name: ATTACHMENT_TEXTS.get(name)
+    shared.load_attachment_text = lambda a: ATTACHMENT_TEXTS.get(a if isinstance(a, str) else a["filename"])
     sys.modules["shared_backend"] = shared
 
     fg = types.ModuleType("file_gen_backend")

@@ -754,8 +754,11 @@ def execute_skill(skill_id: str, user_input: str, thread_id: str = "",
             )
         # With attachments, retrieve_documents searches only them (plus the
         # skill's own knowledge files), never the rest of Space, as in chat.
-        scope = [f["filename"] for f in attached_files] + [k for k in knowledge_sources if k not in
-                                                          {f["filename"] for f in attached_files}]
+        # Attached files by file_id (DFX-118); knowledge files are named in
+        # the skill, so they are looked up by name.
+        attached_names = {f["filename"] for f in attached_files}
+        scope = [attachments.scope_entry(f) for f in attached_files] + [
+            {"file_id": None, "filename": k} for k in knowledge_sources if k not in attached_names]
         tool_config = {"configurable": {attachments.SCOPE_KEY: scope}} if attached_files else None
 
         # The conversation so far, trimmed to the same budget as chat (DFX-26);

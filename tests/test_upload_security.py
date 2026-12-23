@@ -477,6 +477,94 @@ class AttachmentApiTest(ApiTestBase):
         self.assertIsNone(shared.load_attachment_text("missing.txt"))
 
 
+class FileIdScopeTest(ApiTestBase):
+    """DFX-118: an attachment is its file_id. Deleting it and uploading
+    another file with the same name never switches an old chat over."""
+
+    OLD = b"Report: the north region sold 120 scooters in Q3."
+    NEW = b"Report: unrelated notes about tulips and roses."
+
+    def swap_report(self):
+        old = self.upload("Report.txt", body=self.OLD).json()
+        self.client.delete("/api/documents/Report.txt")
+        new = self.upload("Report.txt", body=self.NEW).json()
+        self.assertEqual(new["filename"], "Report.txt")  # same name, different file
+        self.assertNotEqual(new["file_id"], old["file_id"])
+        return {"file_id": old["file_id"], "filename": "Report.txt"}, new
+
+    def test_attached_text_is_not_taken_from_a_new_file_with_the_same_name(self):
+        attached, new = self.swap_report()
+        self.assertIsNone(shared.load_attachment_text(attached))
+        self.assertEqual(shared.load_attachment_text({"file_id": new["file_id"], "filename": "Report.txt"}),
+                         self.NEW.decode())
+
+    def test_the_old_chat_says_the_file_is_no_longer_in_space(self):
+        import attachments
+        from langchain_core.messages import HumanMessage
+        attached, _ = self.swap_report()
+        msg = HumanMessage(content="how many scooters?", additional_kwargs={"attachments": [attached]})
+        out = attachments.expand_message(msg, shared.load_attachment_text)
+        self.assertIn("no longer available or contain no readable text: Report.txt", out.content)
+        self.assertNotIn("tulips", out.content)
+
+    def test_search_in_the_old_chat_never_reaches_the_new_file(self):
+        import attachments
+        from langchain_core.messages import HumanMessage
+        attached, _ = self.swap_report()
+        cfg = attachments.scope_config({}, [HumanMessage(content="q", additional_kwargs={"attachments": [attached]})])
+        out = shared.retrieve_documents.invoke({"query": "tulips and roses"}, cfg)
+        self.assertIn("no longer in Space: Report.txt", out)
+        self.assertNotIn("tulips", out)
+
+    def test_search_still_finds_the_attached_file_by_id(self):
+        import attachments
+        from langchain_core.messages import HumanMessage
+        r = self.upload("Report.txt", body=self.OLD).json()
+        self.upload("other.txt", body=self.NEW)
+        attached = {"file_id": r["file_id"], "filename": "Report.txt"}
+        cfg = attachments.scope_config({}, [HumanMessage(content="q", additional_kwargs={"attachments": [attached]})])
+        out = shared.retrieve_documents.invoke({"query": "tulips and roses"}, cfg)
+        self.assertIn("(📄 Report.txt)", out)
+        self.assertNotIn("other.txt", out)
+
+    def test_messages_from_before_file_ids_are_found_by_name(self):
+        self.upload("legacy.txt", body=b"Legacy policy DX-9.")
+        self.assertEqual(shared.load_attachment_text({"filename": "legacy.txt"}), "Legacy policy DX-9.")
+        self.assertEqual(shared._resolve_scope([{"file_id": None, "filename": "legacy.txt"}])[0],
+                         [docs.find_document(filename="legacy.txt")["file_id"]])
+
+    def test_new_chunks_carry_the_file_id(self):
+        r = self.upload("notes.txt", body=self.OLD).json()
+        mds = [d.metadata for d in shared.vectorstore.docstore._dict.values()]
+        self.assertTrue(mds)
+        self.assertEqual({md["file_id"] for md in mds}, {r["file_id"]})
+
+    def test_start_up_gives_old_chunks_their_file_id_without_reindexing(self):
+        r = self.upload("notes.txt", body=self.OLD).json()
+        for d in shared.vectorstore.docstore._dict.values():
+            d.metadata.pop("file_id")  # as indexed before DFX-118
+        with mock.patch.object(docs, "_ingest_file_rag", side_effect=AssertionError("re-indexed")):
+            docs.space_maintenance()
+            docs.wait_for_indexing()
+        self.assertEqual(shared.indexed_file_ids(), {r["file_id"]})
+        found = shared.search_documents("scooters", [r["file_id"]], k=1)
+        self.assertEqual(found[0].metadata["source"], "notes.txt")
+        # The saved index on disk has them too.
+        from langchain_community.vectorstores import FAISS
+        reloaded = FAISS.load_local(shared.FAISS_INDEX_DIR, shared.embeddings, allow_dangerous_deserialization=True)
+        self.assertEqual({d.metadata.get("file_id") for d in reloaded.docstore._dict.values()}, {r["file_id"]})
+
+    def test_deleting_a_file_removes_only_its_own_chunks(self):
+        r = self.upload("Report.txt", body=self.OLD).json()
+        # Chunks of another file that happen to carry the same name.
+        other = os.path.join(UPLOAD_DIR, "c" * 32 + ".txt")
+        with open(other, "wb") as f:
+            f.write(self.NEW)
+        shared.ingest_file(other, source_name="Report.txt")
+        shared.remove_from_index("Report.txt", file_id=r["file_id"])
+        self.assertEqual(shared.indexed_file_ids(), {"c" * 32})
+
+
 
 class ViewFileApiTest(ApiTestBase):
     """DFX-107: viewing Space files by file_id."""
@@ -1520,7 +1608,7 @@ class SkillAttachmentTest(unittest.TestCase):
                 return AIMessage(content="answer")
 
         for p in (mock.patch.object(skills, "llm", FakeLLM()),
-                  mock.patch.object(skills, "load_attachment_text", side_effect=lambda n: self.TEXTS.get(n)),
+                  mock.patch.object(skills, "load_attachment_text", side_effect=lambda a: self.TEXTS.get(a["filename"])),
                   mock.patch.dict(skills.AVAILABLE_TOOLS, {"retrieve_documents": retrieve_documents})):
             p.start()
             self.addCleanup(p.stop)
@@ -1549,7 +1637,7 @@ class SkillAttachmentTest(unittest.TestCase):
         out = self.run_skill("content-writing", [{"file_id": "f2", "filename": "big.pdf"}])
         self.assertEqual(self.bound, [["retrieve_documents"]])
         self.assertNotIn("word word word", self.sent[0][-1].content)  # not inlined
-        self.assertEqual(self.searches, [("north", ["big.pdf"])])     # scoped to the attachment
+        self.assertEqual(self.searches, [("north", [{"file_id": "f2", "filename": "big.pdf"}])])  # the attachment
         self.assertEqual(out["content"], "answer")
 
     def test_knowledge_files_stay_in_scope_with_attachments(self):
@@ -1557,7 +1645,9 @@ class SkillAttachmentTest(unittest.TestCase):
                             tools=["retrieve_documents"], knowledge_sources=["handbook.pdf"])
         skills.publish_skill("policy-helper")
         self.run_skill("policy-helper", [{"file_id": "f2", "filename": "big.pdf"}])
-        self.assertEqual(self.searches[0][1], ["big.pdf", "handbook.pdf"])
+        # The attachment by file_id; the skill's knowledge file by name (DFX-118).
+        self.assertEqual(self.searches[0][1], [{"file_id": "f2", "filename": "big.pdf"},
+                                               {"file_id": None, "filename": "handbook.pdf"}])
 
     def test_without_attachments_nothing_changes(self):
         skills.execute_skill("content-writing", "write a post", "t")
