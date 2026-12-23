@@ -18,6 +18,9 @@ import * as Dialog from "@radix-ui/react-dialog";
 import { ArrowUp, Menu, PanelRight, Sparkles } from "lucide-react";
 
 const queryClient = new QueryClient();
+const NO_TEXT_WARNING = "No text could be read from this file, so answers can't use its contents.";
+// How often to ask whether an uploaded file has been read yet (DFX-117).
+const INDEXING_POLL_MS = 1500;
 
 interface KgBuildingState {
   [filename: string]: { done: number; total: number } | undefined;
@@ -117,6 +120,24 @@ function AppInner() {
 
   const refreshThreads = () => api.getThreads().then(setThreads).catch(() => {});
   const refreshDocuments = () => api.getDocuments().then(setDocuments).catch(() => {});
+
+  // While Space lists a file that is still being read, refresh it (DFX-117).
+  // A file that could not be read leaves Space; say why.
+  const documentsIndexing = documents.some((d) => d.status === "indexing");
+  const indexingIds = useRef(new Set<string>());
+  useEffect(() => {
+    const present = new Set(documents.map((d) => d.file_id));
+    for (const id of indexingIds.current) {
+      if (present.has(id)) continue;
+      api.getFileStatus(id)
+        .then((st) => st.status === "failed" && setWorkspaceError(st.error || "A file could not be read."))
+        .catch(() => {}); // deleted by the user
+    }
+    indexingIds.current = new Set(documents.filter((d) => d.status === "indexing").map((d) => d.file_id));
+    if (!documentsIndexing) return;
+    const timer = window.setTimeout(refreshDocuments, INDEXING_POLL_MS);
+    return () => window.clearTimeout(timer);
+  }, [documents, documentsIndexing]);
 
   function ensureThreadId(): string {
     if (activeThreadId) return activeThreadId;
@@ -251,16 +272,18 @@ function AppInner() {
     setSpaceNotice("");
     newChat();
     uploadAborts.current.forEach((abort) => abort());
+    const key = crypto.randomUUID();
     setComposerFiles([{
-      key: crypto.randomUUID(),
+      key,
       name: doc.filename,
       size: doc.size ?? 0,
-      status: "ready",
+      status: doc.status === "indexing" ? "indexing" : "ready",
       progress: 1,
       file_id: doc.file_id,
       filename: doc.filename,
-      warning: doc.status === "no_text" ? "No text could be read from this file, so answers can't use its contents." : undefined,
+      warning: doc.status === "no_text" ? NO_TEXT_WARNING : undefined,
     }]);
+    if (doc.status === "indexing") pollIndexing(key, doc.file_id);
   }
 
   /** Space → "Open chat": the conversation the file was first sent in. */
@@ -281,24 +304,68 @@ function AppInner() {
       .then((saved) => {
         // Use the name the server saved the file under: it may differ from
         // the local name (cleaned, or "report (2).pdf" for a repeat).
-        updateFile(key, {
-          status: "ready",
+        const common = {
           progress: 1,
           file_id: saved.file_id,
           filename: saved.filename,
-          file: undefined,
           note: saved.duplicate ? "Already in Space" : undefined,
-          warning: saved.readable === false
-            ? "No text could be read from this file, so answers can't use its contents."
-            : undefined,
-        });
+        };
+        if (saved.status === "indexing") {
+          // Stored; the server reads it in the background (DFX-117). Keep
+          // the File so a failed read can be retried.
+          updateFile(key, { ...common, status: "indexing" });
+          pollIndexing(key, saved.file_id);
+        } else {
+          updateFile(key, {
+            ...common,
+            status: "ready",
+            file: undefined,
+            warning: saved.readable === false ? NO_TEXT_WARNING : undefined,
+          });
+        }
         refreshDocuments();
       })
       .catch((error) => {
         if (error instanceof DOMException && error.name === "AbortError") return; // removed
         updateFile(key, { status: "failed", error: error instanceof Error ? error.message : "Upload failed" });
       })
-      .finally(() => uploadAborts.current.delete(key));
+      .finally(() => {
+        if (uploadAborts.current.get(key) === abort) uploadAborts.current.delete(key);
+      });
+  }
+
+  /** Ask the server how reading an uploaded file is going until it is ready
+   *  or failed (DFX-117). Removing the chip stops it. */
+  function pollIndexing(key: string, fileId: string) {
+    let timer = 0;
+    let stopped = false;
+    const stop = () => {
+      stopped = true;
+      window.clearTimeout(timer);
+    };
+    uploadAborts.current.set(key, stop);
+    const finish = (patch: Partial<ComposerFile>) => {
+      if (uploadAborts.current.get(key) === stop) uploadAborts.current.delete(key);
+      updateFile(key, patch);
+      refreshDocuments();
+    };
+    const check = async () => {
+      if (stopped) return;
+      let st: api.FileStatus | null = null;
+      let gone = false;
+      try {
+        st = await api.getFileStatus(fileId);
+      } catch (error) {
+        gone = error instanceof Error && /no longer in Space/.test(error.message);
+      }
+      if (stopped) return;
+      if (gone) finish({ status: "failed", error: "This file is no longer in Space." });
+      else if (st?.status === "failed") finish({ status: "failed", error: st.error || "The file could not be read." });
+      else if (st && st.status !== "indexing")
+        finish({ status: "ready", file: undefined, warning: st.readable === false ? NO_TEXT_WARNING : undefined });
+      else timer = window.setTimeout(check, INDEXING_POLL_MS); // still reading, or a network blip
+    };
+    timer = window.setTimeout(check, INDEXING_POLL_MS);
   }
 
   function addFiles(files: File[]) {

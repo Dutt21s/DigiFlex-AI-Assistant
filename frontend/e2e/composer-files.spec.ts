@@ -5,6 +5,7 @@ import { expect, test, type Page } from "@playwright/test";
 // DFX-99  attachments are sent as {file_id, filename}, not as [File: …] text
 // DFX-100 a "+" button opens the file picker directly; drag-and-drop and paste
 // DFX-101 one chip per file with upload status; Send waits; failed → retry/remove
+// DFX-117 the server reads a file after the upload returns: "Reading file…" until ready; Send waits
 
 const DOCX = { name: "Detailed Intimation (2).docx", mime: "application/vnd.openxmlformats-officedocument.wordprocessingml.document" };
 const FILES = [
@@ -23,14 +24,20 @@ interface MockOptions {
   unreadable?: string[];
   savedAs?: (n: string) => string;
   chatError?: string;
+  // DFX-117: the upload returns "indexing"; the status route says "indexing"
+  // this many times, then the outcome.
+  indexing?: Record<string, { polls: number; outcome: "ready" | "no_text" | "failed" }>;
 }
 
 const idFor = (name: string) => `id-${name}`;
 const names = (body: Sent) => body.attachments.map((a) => a.filename);
 
 async function mockBackend(page: Page, opts: MockOptions = {}) {
-  const captured = { chatBodies: [] as Sent[], uploads: [] as string[] };
-  const documents: { filename: string; file_id: string }[] = [];
+  const captured = { chatBodies: [] as Sent[], uploads: [] as string[], statusChecks: 0 };
+  const polls: Record<string, number> = {}; // status checks left before the outcome
+  const listPolls: Record<string, number> = {}; // Space list refreshes left, likewise
+  const documents: Record<string, unknown>[] = [];
+  const reportedFailed = new Set<string>(); // DFX-117: a retried upload of these reads fine
   const failures: Record<string, number> = { ...(opts.failTimes ?? {}) };
   const json = (body: unknown, status = 200) => ({ status, contentType: "application/json", body: JSON.stringify(body) });
 
@@ -47,8 +54,36 @@ async function mockBackend(page: Page, opts: MockOptions = {}) {
         return route.fulfill(json({ detail: `Couldn't read '${local}': file is corrupt` }, 400));
       }
       const filename = opts.savedAs ? opts.savedAs(local) : local;
-      documents.push({ filename, file_id: idFor(filename) });
+      if (reportedFailed.has(local)) delete opts.indexing![local];
+      documents.push({
+        filename, file_id: idFor(filename), type: filename.split(".").pop(), size: 12, rag_chunks: 3,
+        status: "ready", uploaded_at: "2026-12-20T10:00:00Z", file_path: `x/${filename}`, source_thread_id: null,
+      });
+      if (opts.indexing?.[local]) {
+        polls[idFor(filename)] = opts.indexing[local].polls;
+        listPolls[idFor(filename)] = opts.indexing[local].polls;
+        return route.fulfill(json({ filename, file_id: idFor(filename), rag_chunks: 0, status: "indexing" }));
+      }
       return route.fulfill(json({ filename, file_id: idFor(filename), rag_chunks: 3, readable: !opts.unreadable?.includes(local) }));
+    }
+    const statusOf = /^\/api\/files\/([^/]+)\/status$/.exec(path);
+    if (statusOf) {
+      captured.statusChecks += 1;
+      const id = decodeURIComponent(statusOf[1]);
+      const entry = Object.entries(opts.indexing ?? {}).find(([n]) => idFor(opts.savedAs ? opts.savedAs(n) : n) === id);
+      if (!entry) return route.fulfill(json({ detail: "This file is no longer in Space." }, 404));
+      if (!documents.some((d) => d.file_id === id) && entry[1].outcome !== "failed")
+        return route.fulfill(json({ detail: "This file is no longer in Space." }, 404));
+      if ((polls[id] ?? 0) > 0) {
+        polls[id] -= 1;
+        return route.fulfill(json({ file_id: id, status: "indexing" }));
+      }
+      const outcome = entry[1].outcome;
+      if (outcome === "failed") {
+        reportedFailed.add(entry[0]);
+        return route.fulfill(json({ file_id: id, status: "failed", error: `Couldn't read '${entry[0]}': no pages` }));
+      }
+      return route.fulfill(json({ file_id: id, status: outcome, readable: outcome === "ready" }));
     }
     if (path === "/api/chat/stream") {
       captured.chatBodies.push(req.postDataJSON());
@@ -56,7 +91,20 @@ async function mockBackend(page: Page, opts: MockOptions = {}) {
       const events = [{ type: "token", text: "Here is the analysis." }, { type: "done", full_text: "Here is the analysis." }];
       return route.fulfill({ status: 200, contentType: "text/event-stream", body: events.map((e) => `data: ${JSON.stringify(e)}\n\n`).join("") });
     }
-    if (path === "/api/documents") return route.fulfill(json(documents));
+    if (path === "/api/documents") {
+      // Space lists a file being read as "indexing" (DFX-117); one that fails leaves Space.
+      const listed = documents.flatMap((d) => {
+        const entry = Object.entries(opts.indexing ?? {}).find(([n]) => idFor(opts.savedAs ? opts.savedAs(n) : n) === d.file_id);
+        if (!entry) return [d];
+        if ((listPolls[d.file_id] ?? 0) > 0) {
+          listPolls[d.file_id] -= 1;
+          return [{ ...d, status: "indexing" }];
+        }
+        polls[d.file_id as string] = 0; // read: the status route agrees from now on
+        return entry[1].outcome === "failed" ? [] : [{ ...d, status: entry[1].outcome }];
+      });
+      return route.fulfill(json(listed));
+    }
     if (path === "/api/threads") return route.fulfill(json([]));
     if (path === "/api/kg-config") return route.fulfill(json({ configured: false }));
     if (path === "/api/kg") return route.fulfill(json({ filenames: [] }));
@@ -214,6 +262,57 @@ async function pasteFiles(page: Page, selector: string, files: { name: string; m
   }, { selector, files });
 }
 
+test("a large scan: Reading file… until the server has read it, and Send waits (DFX-117)", async ({ page }) => {
+  const scan = { name: "scan-200-pages.pdf", mime: "application/pdf" };
+  const captured = await mockBackend(page, { indexing: { [scan.name]: { polls: 2, outcome: "ready" } } });
+  await page.goto("/");
+  await addFiles(page, [scan]);
+  await box(page).fill("summarise the scan");
+  await expect(chip(page, scan.name)).toContainText("Reading file…");
+  await expect(send(page)).toBeDisabled();
+  await expect(chip(page, scan.name)).toContainText("12 B", { timeout: 10_000 }); // ready
+  await expect(chip(page, scan.name)).not.toContainText("Reading");
+  expect(captured.statusChecks).toBe(3);
+  await expect(send(page)).toBeEnabled();
+  await send(page).click();
+  await expect(page.getByText("Here is the analysis.")).toBeVisible();
+  expect(names(captured.chatBodies[0])).toEqual([scan.name]);
+});
+
+test("a file the server can't read shows why, and can be retried (DFX-117)", async ({ page }) => {
+  const scan = { name: "broken.pdf", mime: "application/pdf" };
+  await mockBackend(page, { indexing: { [scan.name]: { polls: 1, outcome: "failed" } } });
+  await page.goto("/");
+  await addFiles(page, [scan]);
+  await expect(chip(page, scan.name)).toContainText("Couldn't read 'broken.pdf': no pages", { timeout: 10_000 });
+  await box(page).fill("hello");
+  await expect(send(page)).toBeDisabled();
+  await chip(page, scan.name).getByRole("button", { name: `Retry ${scan.name}` }).click();
+  await expect(chip(page, scan.name)).toContainText("12 B");
+  await expect(send(page)).toBeEnabled();
+});
+
+test("a file read with no text gets the warning after reading (DFX-117)", async ({ page }) => {
+  const scan = { name: "blank.pdf", mime: "application/pdf" };
+  await mockBackend(page, { indexing: { [scan.name]: { polls: 0, outcome: "no_text" } } });
+  await page.goto("/");
+  await addFiles(page, [scan]);
+  await expect(chip(page, scan.name)).toContainText("No text found", { timeout: 10_000 });
+});
+
+test("removing a chip while the file is read stops asking about it (DFX-117)", async ({ page }) => {
+  const scan = { name: "slow.pdf", mime: "application/pdf" };
+  const captured = await mockBackend(page, { indexing: { [scan.name]: { polls: 1000, outcome: "ready" } } });
+  await page.goto("/");
+  await addFiles(page, [scan]);
+  await expect(chip(page, scan.name)).toContainText("Reading file…");
+  await expect.poll(() => captured.statusChecks, { timeout: 10_000 }).toBeGreaterThan(0);
+  await chip(page, scan.name).getByRole("button", { name: `Remove ${scan.name}` }).click();
+  const after = captured.statusChecks;
+  await page.waitForTimeout(3500);
+  expect(captured.statusChecks).toBe(after);
+});
+
 test("drag-and-drop and paste attach files on Home", async ({ page }) => {
   const captured = await mockBackend(page);
   await page.goto("/");
@@ -258,6 +357,19 @@ test("uploading in the Space dialog adds to Space only, not to the message", asy
   await expect.poll(() => captured.uploads).toEqual(["notes.txt"]);
   await page.keyboard.press("Escape");
   await expect(page.locator(".lp-composer").getByRole("list", { name: "Attached files" })).toHaveCount(0);
+});
+
+test("Space dialog: a file being read says so, and one that can't be read says why (DFX-117)", async ({ page }) => {
+  const scan = { name: "broken-scan.pdf", mime: "application/pdf" };
+  await mockBackend(page, { indexing: { [scan.name]: { polls: 2, outcome: "failed" } } });
+  await page.goto("/");
+  await page.getByRole("button", { name: "Space" }).first().click();
+  const chooser = page.waitForEvent("filechooser");
+  await page.getByTitle("Upload files").click();
+  await (await chooser).setFiles(asPayload([scan]));
+  await expect(page.locator(".space-item").filter({ hasText: scan.name })).toContainText("Reading file…");
+  await expect(page.getByText("Couldn't read 'broken-scan.pdf': no pages")).toBeVisible({ timeout: 10_000 });
+  await expect(page.locator(".space-item").filter({ hasText: scan.name })).toHaveCount(0);
 });
 
 test("a send rejected by the server shows its message", async ({ page }) => {

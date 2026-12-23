@@ -160,8 +160,13 @@ class ApiTestBase(unittest.TestCase):
         db.DB_PATH = self._saved_db
         os.chdir(_CWD)
 
-    def upload(self, name, body=b"hello world, this is a test document.", ctype="text/plain"):
-        return self.client.post("/api/documents", files={"file": (name, body, ctype)})
+    def upload(self, name, body=b"hello world, this is a test document.", ctype="text/plain", wait=True):
+        """POST a file; by default also wait until it is indexed (DFX-117:
+        indexing runs in the background after the response)."""
+        r = self.client.post("/api/documents", files={"file": (name, body, ctype)})
+        if wait:
+            docs.wait_for_indexing()
+        return r
 
     def stored_files(self):
         return sorted(os.listdir(UPLOAD_DIR))
@@ -228,8 +233,13 @@ class UploadTest(ApiTestBase):
         self.assertEqual(r.content, b"second version of the file")
 
     def test_unreadable_file_leaves_nothing_behind(self):
+        # Accepted at once (DFX-117); reading it fails in the background.
         r = self.upload("broken.pdf", b"not really a pdf", "application/pdf")
-        self.assertEqual(r.status_code, 400)
+        self.assertEqual(r.status_code, 200)
+        status = self.client.get(f"/api/files/{r.json()['file_id']}/status")
+        self.assertEqual(status.status_code, 200)
+        self.assertEqual(status.json()["status"], "failed")
+        self.assertIn("Couldn't read 'broken.pdf'", status.json()["error"])
         self.assertEqual(self.stored_files(), [])
         self.assertEqual(self.rows(), [])
 
@@ -640,6 +650,119 @@ class SpaceRegistryTest(ApiTestBase):
         self.assertTrue(again["duplicate"])
         self.assertEqual(again["filename"], "legacy.txt")
 
+
+
+class BackgroundIndexTest(ApiTestBase):
+    """DFX-117: uploads return before the file is read; status goes
+    indexing → ready / no_text / failed; restarts resume."""
+
+    def setUp(self):
+        super().setUp()
+        import threading
+        self.release = threading.Event()
+        self.addCleanup(self.release.set)
+        real = docs._ingest_file_rag
+
+        def slow_ingest(path, source_name=None):
+            self.release.wait(30)
+            return real(path, source_name=source_name)
+
+        patcher = mock.patch.object(docs, "_ingest_file_rag", slow_ingest)
+        patcher.start()
+        self.addCleanup(patcher.stop)
+
+    def status(self, file_id):
+        return self.client.get(f"/api/files/{file_id}/status").json()
+
+    def test_upload_returns_while_the_file_is_still_being_read(self):
+        import time
+        start = time.monotonic()
+        r = self.upload("scan.txt", body=b"Policy DX-4471 covers the scooter.", wait=False)
+        self.assertLess(time.monotonic() - start, 2)
+        self.assertEqual(r.status_code, 200)
+        body = r.json()
+        self.assertEqual(body["status"], "indexing")
+        self.assertNotIn("readable", body)  # not known yet
+        self.assertEqual(self.status(body["file_id"])["status"], "indexing")
+        self.assertEqual(self.client.get("/api/documents").json()[0]["status"], "indexing")
+        self.release.set()
+        docs.wait_for_indexing()
+        done = self.status(body["file_id"])
+        self.assertEqual((done["status"], done["readable"]), ("ready", True))
+        self.assertGreater(done["rag_chunks"], 0)
+        found = shared.search_documents("scooter policy", k=1)
+        self.assertEqual(found[0].metadata["source"], "scan.txt")
+
+    def test_a_file_with_no_text_ends_as_no_text(self):
+        with mock.patch.object(docs.shared_backend, "LOADER_MAP", {".txt": lambda p: []}):
+            fid = self.upload("empty.txt", body=b"   ", wait=False).json()["file_id"]
+            self.release.set()
+            docs.wait_for_indexing()
+        st = self.status(fid)
+        self.assertEqual((st["status"], st["readable"]), ("no_text", False))
+
+    def test_the_same_file_again_while_indexing_is_that_entry(self):
+        first = self.upload("a.txt", body=b"same bytes", wait=False).json()
+        again = self.upload("b.txt", body=b"same bytes", wait=False).json()
+        self.assertTrue(again["duplicate"])
+        self.assertEqual((again["file_id"], again["status"]), (first["file_id"], "indexing"))
+        self.release.set()
+        docs.wait_for_indexing()
+
+    def test_deleted_while_indexing_leaves_no_chunks(self):
+        r = self.upload("gone.txt", body=b"The scooter registration number is MH02 4471.", wait=False).json()
+        self.client.delete("/api/documents/gone.txt")
+        self.release.set()
+        docs.wait_for_indexing()
+        vs = shared.vectorstore
+        sources = set() if vs is None else {d.metadata["source"] for d in vs.docstore._dict.values()}
+        self.assertNotIn("gone.txt", sources)
+        self.assertEqual(self.client.get(f"/api/files/{r['file_id']}/status").status_code, 404)
+
+    def test_deleted_after_its_chunks_were_added_leaves_no_chunks(self):
+        self.release.set()
+        real = shared.ingest_file
+
+        def ingest_then_user_deletes(path, source_name=None):
+            # The user deletes it (row gone, chunks removed) just before this
+            # worker adds its chunks.
+            conn = docs._get_conn()
+            conn.execute("DELETE FROM documents WHERE filename = ?", (source_name,))
+            conn.commit()
+            conn.close()
+            return real(path, source_name=source_name)
+
+        with mock.patch.object(docs, "_ingest_file_rag", ingest_then_user_deletes):
+            self.upload("late.txt", body=b"The invoice total is 4471 rupees.")
+        vs = shared.vectorstore
+        sources = set() if vs is None else {d.metadata["source"] for d in vs.docstore._dict.values()}
+        self.assertNotIn("late.txt", sources)
+        self.assertEqual(self.rows(), [])
+
+    def test_unknown_file_status_is_404(self):
+        self.assertEqual(self.client.get("/api/files/" + "f" * 32 + "/status").status_code, 404)
+
+    def test_a_file_cut_off_by_a_restart_is_indexed_at_start_up(self):
+        self.release.set()
+        r = self.upload("notes.txt", body=b"The garden has roses and tulips.").json()
+        # As if the server stopped mid-index: the row still says "indexing".
+        docs.shared_backend.remove_from_index("notes.txt")
+        conn = docs._get_conn()
+        conn.execute("UPDATE documents SET index_status = 'indexing', rag_chunks = 0")
+        conn.commit()
+        conn.close()
+        self.assertEqual(self.status(r["file_id"])["status"], "indexing")
+        docs.space_maintenance()
+        docs.wait_for_indexing()
+        self.assertEqual(self.status(r["file_id"])["status"], "ready")
+        found = shared.search_documents("roses", k=1)
+        self.assertEqual(found[0].metadata["source"], "notes.txt")
+
+    def test_scripts_still_index_before_returning(self):
+        self.release.set()
+        name, chunks = docs.save_and_register("script.txt", b"Indexed straight away by the eval script.")
+        self.assertGreater(chunks, 0)
+        self.assertEqual(docs.find_document(filename=name)["status"], "ready")
 
 
 class HtmlSandboxTest(ApiTestBase):
@@ -1641,7 +1764,7 @@ class MigrationTest(unittest.TestCase):
 
     def test_fresh_database_has_owner_columns_and_indexes_everywhere(self):
         path = os.path.join(self.root, "fresh.db")
-        self.assertEqual(db.migrate(path), [1, 2, 3, 4, 5])
+        self.assertEqual(db.migrate(path), [1, 2, 3, 4, 5, 6])
         conn = sqlite3.connect(path)
         tables = {r[0] for r in conn.execute("SELECT name FROM sqlite_master WHERE type='table'")} - self.SYSTEM_TABLES
         self.assertGreaterEqual(tables, {"documents", "threads", "tool_policies", "tool_approval_decisions", "skills",
@@ -1675,7 +1798,7 @@ class MigrationTest(unittest.TestCase):
         conn.commit()
         conn.close()
 
-        self.assertEqual(db.migrate(path), [1, 2, 3, 4, 5])
+        self.assertEqual(db.migrate(path), [1, 2, 3, 4, 5, 6])
         conn = sqlite3.connect(path)
         (row,) = conn.execute("SELECT workspace_id, user_id, filename, file_path, rag_chunks, size FROM documents").fetchall()
         new_path = os.path.join("data", "default", "default", "uploads", "a" * 32 + ".txt")
@@ -1698,7 +1821,7 @@ class MigrationTest(unittest.TestCase):
                 db.migrate(path)
         conn = sqlite3.connect(path)
         self.assertNotIn("half_done", {r[0] for r in conn.execute("SELECT name FROM sqlite_master")})
-        self.assertEqual([r[0] for r in conn.execute("SELECT version FROM schema_migrations ORDER BY 1")], [1, 2, 3, 4, 5])
+        self.assertEqual([r[0] for r in conn.execute("SELECT version FROM schema_migrations ORDER BY 1")], [1, 2, 3, 4, 5, 6])
 
 
 class TwoUsersTest(ApiTestBase):
@@ -1719,7 +1842,9 @@ class TwoUsersTest(ApiTestBase):
         super().tearDown()
 
     def up(self, who, name, body=b"shared words about the quarterly budget", ctype="text/plain"):
-        return self.client.post("/api/documents", files={"file": (name, body, ctype)}, headers=who)
+        r = self.client.post("/api/documents", files={"file": (name, body, ctype)}, headers=who)
+        docs.wait_for_indexing()
+        return r
 
     def chat(self, who, thread_id, message="hello", attachments=()):
         with mock.patch.object(api, "_stream_graph_events", lambda graph_input, tid: iter(())):

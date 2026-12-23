@@ -86,16 +86,20 @@ export function AttachmentTray({
         const name = f.filename || f.name;
         const pct = Math.round(f.progress * 100);
         let status: string;
-        if (f.status === "uploading") status = pct < 100 ? `Uploading ${pct}%` : "Reading file…";
+        if (f.status === "uploading") status = pct < 100 ? `Uploading ${pct}%` : "Saving…";
+        // Saved; the server is still reading it (OCR can take a while, DFX-117). Send waits.
+        else if (f.status === "indexing") status = "Reading file…";
         else if (f.status === "failed") status = f.error || "Upload failed";
         else status = [formatSize(f.size), f.warning ? "No text found" : "", f.note ?? ""].filter(Boolean).join(" · ");
         return (
           <li
             key={f.key}
             className={`attachment-chip attachment-chip-${f.status}${f.warning ? " attachment-chip-warning" : ""}`}
-            title={f.status === "failed" ? `${name}: ${status}` : f.warning ? `${name}: ${f.warning}` : name}
+            title={f.status === "failed" ? `${name}: ${status}`
+              : f.status === "indexing" ? `${name}: reading the file. You can send once it's ready.`
+              : f.warning ? `${name}: ${f.warning}` : name}
           >
-            {f.status === "uploading" ? (
+            {f.status === "uploading" || f.status === "indexing" ? (
               <Loader2 size={14} className="attachment-chip-spin" aria-hidden="true" />
             ) : f.status === "failed" || f.warning ? (
               <AlertTriangle size={14} aria-hidden="true" />
