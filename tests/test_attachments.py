@@ -36,6 +36,11 @@ RESUME = {"file_id": "b" * 32, "filename": "resume.pdf"}
 DOCX_TEXT = "Intimation of claim. Policy number DX-4471. The insured vehicle was damaged on 3 March 2026."
 
 
+def by_name(texts: dict):
+    """A text loader (it is given the attachment) reading from {filename: text}."""
+    return lambda a: texts.get(a["filename"])
+
+
 def human(text, *files):
     return HumanMessage(content=text, additional_kwargs={"attachments": list(files)} if files else {})
 
@@ -53,7 +58,7 @@ class AttachmentHelpersTest(unittest.TestCase):
         self.assertEqual([a["filename"] for a in att.thread_attachments(msgs)], [DOCX["filename"], "resume.pdf"])
 
     def test_small_file_is_inlined_with_header_and_citation_tag(self):
-        out = att.expand_message(human("analyse the file", DOCX), {DOCX["filename"]: DOCX_TEXT}.get)
+        out = att.expand_message(human("analyse the file", DOCX), by_name({DOCX["filename"]: DOCX_TEXT}))
         self.assertTrue(out.content.startswith("analyse the file"))
         self.assertIn(f"--- Attached file: {DOCX['filename']} ---", out.content)
         self.assertIn("Policy number DX-4471", out.content)
@@ -73,13 +78,13 @@ class AttachmentHelpersTest(unittest.TestCase):
 
     def test_inline_budget_is_shared_between_files(self):
         texts = {DOCX["filename"]: "x " * 6_000, "resume.pdf": "y " * 6_000}  # ~3k tokens each
-        out = att.expand_message(human("compare", DOCX, RESUME), texts.get, max_tokens=4_000)
+        out = att.expand_message(human("compare", DOCX, RESUME), by_name(texts), max_tokens=4_000)
         self.assertIn(f"--- Attached file: {DOCX['filename']} ---", out.content)
         self.assertNotIn("--- Attached file: resume.pdf ---", out.content)
         self.assertIn("too large to include in full: resume.pdf", out.content)
 
     def test_missing_or_empty_file_is_reported(self):
-        out = att.expand_message(human("q", DOCX, RESUME), {"resume.pdf": "   "}.get)
+        out = att.expand_message(human("q", DOCX, RESUME), by_name({"resume.pdf": "   "}))
         self.assertIn("no longer available or contain no readable text: " + DOCX["filename"] + ", resume.pdf", out.content)
 
     def test_loader_error_is_treated_as_unreadable(self):
@@ -104,7 +109,7 @@ class AttachmentHelpersTest(unittest.TestCase):
         self.assertIs(att.scope_config(base, [human("q")]), base)
         self.assertIsNone(att.scoped_files(base))
         scoped = att.scope_config(base, [human("q", DOCX)])
-        self.assertEqual(att.scoped_files(scoped), [DOCX["filename"]])
+        self.assertEqual(att.scoped_files(scoped), [DOCX])  # by file_id (DFX-118)
         self.assertEqual(scoped["configurable"]["thread_id"], "t")
         self.assertNotIn("attached_files", base["configurable"])  # input not mutated
 
@@ -147,7 +152,7 @@ class GraphAttachmentTest(unittest.TestCase):
     def test_retrieval_is_scoped_to_attached_files(self):
         self.send(human("what is the policy number?", DOCX),
                   AIMessage(content="", tool_calls=[call("retrieve_documents", {"query": "policy number"})]))
-        self.assertEqual(harness.RETRIEVE_SCOPES, [[DOCX["filename"]]])
+        self.assertEqual(harness.RETRIEVE_SCOPES, [[DOCX]])
 
     def test_follow_up_keeps_using_the_attachment(self):
         self.send(human("analyse the file", DOCX))
@@ -155,7 +160,7 @@ class GraphAttachmentTest(unittest.TestCase):
                   AIMessage(content="", tool_calls=[call("retrieve_documents", {"query": "damage date"})]))
         system = self.sent()[0]
         self.assertIn(DOCX["filename"], system.content)
-        self.assertEqual(harness.RETRIEVE_SCOPES, [[DOCX["filename"]]])
+        self.assertEqual(harness.RETRIEVE_SCOPES, [[DOCX]])
         # The earlier attached message still carries the file text.
         self.assertTrue(any("Policy number DX-4471" in m.content for m in self.sent()[1:] if isinstance(m, HumanMessage)))
 
@@ -215,8 +220,8 @@ class ScopedSearchTest(unittest.TestCase):
         from langchain_community.vectorstores import FAISS
         from langchain_core.documents import Document
         resume = [Document(page_content=f"Resume of Jane Doe. Skills: analysis, files, documents, reports {i}.",
-                           metadata={"source": "resume.pdf"}) for i in range(30)]
-        docx = [Document(page_content=DOCX_TEXT, metadata={"source": DOCX["filename"]})]
+                           metadata={"source": "resume.pdf", "file_id": RESUME["file_id"]}) for i in range(30)]
+        docx = [Document(page_content=DOCX_TEXT, metadata={"source": DOCX["filename"], "file_id": DOCX["file_id"]})]
         self.shared.vectorstore = FAISS.from_documents(resume + docx, self.shared.embeddings)
 
     def tearDown(self):
@@ -227,19 +232,40 @@ class ScopedSearchTest(unittest.TestCase):
         self.assertEqual({d.metadata["source"] for d in found}, {"resume.pdf"})
 
     def test_scoped_search_returns_only_the_attached_file(self):
-        found = self.shared.search_documents("analyse the documents and files", [DOCX["filename"]])
+        found = self.shared.search_documents("analyse the documents and files", [DOCX["file_id"]])
         self.assertEqual([d.metadata["source"] for d in found], [DOCX["filename"]])
 
+    def test_a_file_with_the_same_name_is_not_the_attached_one(self):
+        """DFX-118: chunks of another file called like the attachment don't count."""
+        from langchain_core.documents import Document
+        self.shared.vectorstore.add_documents([Document(page_content="New unrelated report about tulips.",
+                                                        metadata={"source": DOCX["filename"], "file_id": "c" * 32})])
+        found = self.shared.search_documents("tulips report", [DOCX["file_id"]], k=10)
+        self.assertEqual({d.metadata["file_id"] for d in found}, {DOCX["file_id"]})
+
+    def _scope(self, ids, gone=()):
+        from unittest import mock
+        return mock.patch.object(self.shared, "_resolve_scope", return_value=(list(ids), list(gone)))
+
     def test_tool_uses_the_scope_from_config(self):
-        cfg = {"configurable": {"attached_files": [DOCX["filename"]]}}
-        out = self.shared.retrieve_documents.invoke({"query": "analyse the documents"}, cfg)
+        cfg = {"configurable": {"attached_files": [DOCX]}}
+        with self._scope([DOCX["file_id"]]):
+            out = self.shared.retrieve_documents.invoke({"query": "analyse the documents"}, cfg)
         self.assertIn(f"(📄 {DOCX['filename']})", out)
         self.assertNotIn("resume.pdf", out)
 
     def test_tool_says_when_attached_files_have_nothing(self):
-        cfg = {"configurable": {"attached_files": ["gone.docx"]}}
-        out = self.shared.retrieve_documents.invoke({"query": "anything"}, cfg)
+        cfg = {"configurable": {"attached_files": [{"file_id": "d" * 32, "filename": "empty.docx"}]}}
+        with self._scope(["d" * 32]):
+            out = self.shared.retrieve_documents.invoke({"query": "anything"}, cfg)
         self.assertIn("attached files don't cover this", out)
+
+    def test_tool_says_when_the_attached_file_is_gone(self):
+        cfg = {"configurable": {"attached_files": [{"file_id": "e" * 32, "filename": "gone.docx"}]}}
+        with self._scope([], ["gone.docx"]):
+            out = self.shared.retrieve_documents.invoke({"query": "anything"}, cfg)
+        self.assertIn("no longer in Space: gone.docx", out)
+        self.assertNotIn("resume.pdf", out)
 
 
 if __name__ == "__main__":

@@ -96,10 +96,17 @@ LOADER_MAP = {ext: _load_markdown for ext in extract_backend.CONVERTERS}
 _index_lock = threading.RLock()
 
 
+def file_id_of(stored_path: str) -> str:
+    """A stored file's stable id: its generated name without the extension
+    (DFX-99). Unlike the display name it never changes or repeats."""
+    return os.path.splitext(os.path.basename(stored_path))[0]
+
+
 def ingest_file(file_path: str, source_name: str | None = None) -> int:
     """Convert a stored file to Markdown and index it for RAG. `source_name`
     is the name citations show (files are stored under generated names
-    since DFX-11)."""
+    since DFX-11); each chunk also carries the file's file_id, which is what
+    scoping and deletes go by (DFX-118)."""
     global vectorstore
     ext = Path(file_path).suffix.lower()
     loader_fn = LOADER_MAP.get(ext)
@@ -113,6 +120,7 @@ def ingest_file(file_path: str, source_name: str | None = None) -> int:
     ctx = request_context.current()
     for d in raw_docs:
         d.metadata["source"] = source
+        d.metadata["file_id"] = file_id_of(file_path)
         d.metadata["workspace_id"] = ctx.workspace_id
         d.metadata["user_id"] = ctx.user_id
 
@@ -166,9 +174,27 @@ def indexed_sources() -> set:
         return {d.metadata.get("source") for d in vectorstore.docstore._dict.values() if _is_mine(d.metadata)}
 
 
-def remove_from_index(source_name: str) -> int:
-    """Remove a deleted Space file's chunks, so answers can't use it (DFX-102)."""
-    return _remove_chunks(lambda md: not (_is_mine(md) and md.get("source") == source_name))
+def indexed_file_ids() -> set:
+    """file_ids of the current user's files that have chunks in the index."""
+    with _index_lock:
+        if vectorstore is None:
+            return set()
+        return {d.metadata.get("file_id") for d in vectorstore.docstore._dict.values()
+                if _is_mine(d.metadata) and d.metadata.get("file_id")}
+
+
+def remove_from_index(source_name: str, file_id: str | None = None) -> int:
+    """Remove a deleted Space file's chunks, so answers can't use it (DFX-102).
+    With a file_id, only that file's chunks (and older chunks without a
+    file_id under that name) go; another file with the same name stays."""
+    def doomed(md):
+        if not _is_mine(md):
+            return False
+        if file_id is None:
+            return md.get("source") == source_name
+        return md.get("file_id") == file_id or (not md.get("file_id") and md.get("source") == source_name)
+
+    return _remove_chunks(lambda md: not doomed(md))
 
 
 def clear_owner_chunks() -> int:
@@ -177,19 +203,58 @@ def clear_owner_chunks() -> int:
 
 
 def purge_orphan_chunks(valid) -> int:
-    """Remove chunks of files no longer in Space (deleted before DFX-102).
-    `valid` holds (workspace_id, user_id, filename) for every Space file."""
+    """Remove chunks of files no longer in Space (deleted before DFX-102),
+    and chunks labelled with a name the file no longer has (they are
+    rebuilt under the current one). `valid` holds (workspace_id, user_id,
+    file_id, filename) for every Space file; chunks from before DFX-118
+    have no file_id and are matched by name."""
     valid = set(valid)
-    return _remove_chunks(lambda md: (*_owner_of(md), md.get("source")) in valid)
+    names = {(w, u, n) for w, u, _, n in valid}
+
+    def keep(md):
+        if md.get("file_id"):
+            return (*_owner_of(md), md["file_id"], md.get("source")) in valid
+        return (*_owner_of(md), md.get("source")) in names
+
+    return _remove_chunks(keep)
 
 
-def load_attachment_text(filename: str) -> str | None:
-    """The Markdown of a Space document by its display name, or None if it
-    is no longer in Space. Read from the copy saved at upload, so OCR and
-    parsing don't run again on every turn."""
-    from documents_backend import get_document_path  # documents_backend imports this module
+def backfill_chunk_file_ids(file_ids) -> int:
+    """Give chunks indexed before DFX-118 their file's file_id. `file_ids`
+    maps (workspace_id, user_id, filename) → file_id for every Space file.
+    Only metadata changes; nothing is re-embedded. Returns chunks updated."""
+    global vectorstore
+    with _index_lock:
+        if vectorstore is None:
+            return 0
+        n = 0
+        for d in vectorstore.docstore._dict.values():
+            md = d.metadata
+            if md.get("file_id"):
+                continue
+            fid = file_ids.get((*_owner_of(md), md.get("source")))
+            if fid:
+                md["file_id"] = fid
+                n += 1
+        if n:
+            vectorstore.save_local(FAISS_INDEX_DIR)
+        return n
 
-    path = get_document_path(filename)
+
+def load_attachment_text(attachment) -> str | None:
+    """The Markdown of an attached Space document, or None if it is no
+    longer in Space. Found by file_id (DFX-118), or by name for a message
+    from before DFX-99 (or when given just a name). Read from the copy saved
+    at upload, so OCR and parsing don't run again on every turn."""
+    # documents_backend imports this module.
+    from documents_backend import get_document_path, get_document_path_by_id
+
+    if isinstance(attachment, str):
+        path = get_document_path(attachment)
+    elif attachment.get("file_id"):
+        path = get_document_path_by_id(attachment["file_id"])
+    else:
+        path = get_document_path(attachment.get("filename") or "")
     if path is None:
         return None
     return extract_backend.markdown_for(path)
@@ -203,21 +268,37 @@ def clear_documents():
             shutil.rmtree(FAISS_INDEX_DIR)
 
 
-def search_documents(query: str, files: list[str] | None = None, k: int = 4) -> list[Document]:
-    """Similarity search over Space; limited to `files` (display names)
-    when given. A filtered search scans the whole index, so other documents
-    can't crowd the attached ones out of the results (DFX-99)."""
+def search_documents(query: str, file_ids: list[str] | None = None, k: int = 4) -> list[Document]:
+    """Similarity search over Space; limited to these files (by file_id,
+    DFX-118) when given. A filtered search scans the whole index, so other
+    documents can't crowd the attached ones out of the results (DFX-99)."""
     if vectorstore is None:
         return []
     # Only the current user's chunks (DFX-15), and only the attached files
     # when there are any (DFX-99). A filtered search scans the whole index.
-    allowed = set(files) if files else None
+    allowed = set(file_ids) if file_ids is not None else None
     return vectorstore.similarity_search(
         query,
         k=k,
-        filter=lambda md: _is_mine(md) and (allowed is None or md.get("source") in allowed),
+        filter=lambda md: _is_mine(md) and (allowed is None or md.get("file_id") in allowed),
         fetch_k=max(vectorstore.index.ntotal, k),
     )
+
+
+def _resolve_scope(entries: list[dict]) -> tuple[list[str], list[str]]:
+    """(file_ids still in Space, names of those that are not). An entry
+    without a file_id (pre-DFX-99 message, a skill's knowledge file) is
+    looked up by its name."""
+    from documents_backend import find_document  # documents_backend imports this module
+
+    ids, gone = [], []
+    for e in entries:
+        doc = find_document(file_id=e["file_id"]) if e.get("file_id") else find_document(filename=e.get("filename"))
+        if doc is None:
+            gone.append(e.get("filename") or "a file")
+        elif doc["file_id"] not in ids:
+            ids.append(doc["file_id"])
+    return ids, gone
 
 
 @tool
@@ -226,16 +307,26 @@ def retrieve_documents(query: str, config: RunnableConfig) -> str:
     images, text files, etc.) for information relevant to the query. Use
     this whenever the question could relate to something the user uploaded.
     In a conversation with attached files it searches only those files."""
-    files = attachments.scoped_files(config)
+    scope = attachments.scoped_files(config)
+    gone_note = ""
+    file_ids = None
+    if scope:
+        file_ids, gone = _resolve_scope(scope)
+        if gone:
+            gone_note = ("\n\nThese attached files are no longer in Space: " + ", ".join(gone)
+                         + ". Tell the user if the question depends on them.")
+        if not file_ids:
+            return ("The attached files are no longer in Space: " + ", ".join(gone)
+                    + ". Tell the user; do not answer from other files.")
     if vectorstore is None:
         return "No documents have been uploaded yet."
 
-    results = search_documents(query, files)
+    results = search_documents(query, file_ids)
     if not results:
-        if files:
+        if scope:
             return ("Nothing relevant was found in the attached files ("
-                    + ", ".join(files) + "). Tell the user the attached files don't cover this; "
-                    "do not answer from other files.")
+                    + ", ".join(e["filename"] for e in scope) + "). Tell the user the attached files don't cover "
+                    "this; do not answer from other files." + gone_note)
         return "No relevant information found in the uploaded documents."
 
     formatted = []
@@ -247,7 +338,7 @@ def retrieve_documents(query: str, config: RunnableConfig) -> str:
             f"[Citation tag for this content — copy it exactly, right after the "
             f"sentence that uses it: {citation_tag}]"
         )
-    return "\n\n---\n\n".join(formatted)
+    return "\n\n---\n\n".join(formatted) + gone_note
 
 
 @tool

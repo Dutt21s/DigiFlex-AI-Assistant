@@ -212,13 +212,12 @@ def _index_in_background(name: str, file_path: str) -> None:
     conn = _get_conn()
     try:
         still_there = _set_indexed(conn, file_path, chunks)
-        name_taken = conn.execute(f"SELECT 1 FROM documents WHERE {OWNER} AND filename = ?",
-                                  (*_owner(), name)).fetchone()
     finally:
         conn.close()
-    if not still_there and not name_taken:
-        # Deleted while it was being indexed: take its chunks back out.
-        shared_backend.remove_from_index(name)
+    if not still_there:
+        # Deleted while it was being indexed: take its chunks back out
+        # (by file_id, so another file with this name keeps its own).
+        shared_backend.remove_from_index(name, file_id=file_id_for(file_path))
 
 
 def resume_indexing() -> list[str]:
@@ -314,7 +313,7 @@ def save_and_register(raw_name: str, data: Union[bytes, BinaryIO]) -> tuple[str,
 def file_id_for(stored_path: str) -> str:
     """A document's stable id: its generated stored name without the
     extension (DFX-99). Unlike the display name, it never changes."""
-    return os.path.splitext(os.path.basename(stored_path))[0]
+    return shared_backend.file_id_of(stored_path)
 
 
 def _size_of(path: str, stored: Optional[int]) -> Optional[int]:
@@ -389,7 +388,18 @@ def get_document_path(display_name: str) -> Optional[str]:
     conn.close()
     if not row:
         return None
-    path = row[0]
+    return _checked_path(display_name, row[0])
+
+
+def get_document_path_by_id(file_id: str) -> Optional[str]:
+    """As get_document_path, for the document with this file_id (DFX-118)."""
+    doc = find_document(file_id=file_id) if file_id else None
+    if doc is None:
+        return None
+    return _checked_path(doc["filename"], doc["file_path"])
+
+
+def _checked_path(display_name: str, path: str) -> Optional[str]:
     folder = storage.uploads_dir(create=False)
     if not stored_path_inside(folder, path):
         log.warning("Refusing document %r: stored path %r is outside %s", display_name, path, folder)
@@ -409,7 +419,7 @@ def remove_document(filename: str):
     if not row:
         return
     # Its chunks leave the search index, so no answer can use it (DFX-102).
-    shared_backend.remove_from_index(filename)
+    shared_backend.remove_from_index(filename, file_id=file_id_for(row[0]))
     folder = storage.uploads_dir(create=False)
     if not stored_path_inside(folder, row[0]):
         log.warning("Not deleting %r: stored path is outside %s", row[0], folder)
@@ -456,10 +466,10 @@ def reindex_missing() -> list[str]:
     that produced no text before Markdown/OCR conversion (DFX-106), and files
     whose chunks were labelled with an older name and so were removed as
     leftovers (DFX-102). Returns the names now indexed."""
-    indexed = shared_backend.indexed_sources()
+    indexed = shared_backend.indexed_file_ids()
     fixed = []
     for d in list_documents():
-        if d["filename"] in indexed or d["status"] == "indexing":
+        if d["file_id"] in indexed or d["status"] == "indexing":
             continue  # an "indexing" file is resume_indexing's
         path = get_document_path(d["filename"])
         if path is None:
@@ -506,10 +516,14 @@ def space_maintenance() -> None:
         valid = set()
         for ctx in owners():
             with request_context.use(ctx):
-                valid |= {(ctx.workspace_id, ctx.user_id, d["filename"]) for d in list_documents()}
+                valid |= {(ctx.workspace_id, ctx.user_id, d["file_id"], d["filename"]) for d in list_documents()}
         removed = shared_backend.purge_orphan_chunks(valid)
         if removed:
             log.info("Removed %d search chunks of files no longer in Space", removed)
+        # Chunks from before DFX-118 get their file's file_id.
+        filled = shared_backend.backfill_chunk_file_ids({(w, u, n): f for w, u, f, n in valid})
+        if filled:
+            log.info("Added file_id to %d search chunks", filled)
     except Exception:
         log.exception("Space clean-up failed")
     for ctx in owners():
