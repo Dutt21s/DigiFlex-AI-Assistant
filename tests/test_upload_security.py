@@ -1671,6 +1671,110 @@ class SkillAttachmentTest(unittest.TestCase):
         self.assertEqual(self.bound, [])
 
 
+class SkillStepsTest(ApiTestBase):
+    """DFX-115: a skill's tool calls are reported as reasoning steps while
+    it runs, streamed as reasoning_step events; the activity panel and the
+    tool_call events stay chat-turn tools only."""
+
+    def setUp(self):
+        super().setUp()
+        skills.ensure_platform_skills_seeded()
+        from langchain_core.messages import AIMessage
+        from langchain_core.tools import tool
+        test = self
+        self.tool_runs = []
+
+        @tool
+        def analyze_data(filename: str, operation: str, column: str = "", group_by: str = "") -> str:
+            """Analyse a data file."""
+            test.tool_runs.append(operation)
+            if operation == "explode":
+                raise ValueError("bad operation")
+            return f"{operation} done"
+
+        script = [
+            AIMessage(content="", tool_calls=[
+                {"name": "analyze_data", "id": "c1",
+                 "args": {"filename": "sales.csv", "operation": "groupby_sum", "column": "SALES", "group_by": "YEAR_ID"}},
+                {"name": "generate_file", "id": "c2", "args": {"file_type": "pdf", "filename": "x", "content": "y"}},
+            ]),
+            AIMessage(content="", tool_calls=[
+                {"name": "analyze_data", "id": "c3", "args": {"filename": "sales.csv", "operation": "explode"}}]),
+            AIMessage(content="Sales by year are ready."),
+        ]
+
+        class FakeLLM:
+            def bind_tools(self, tools, **kw):
+                outer = self
+
+                class Bound:
+                    def invoke(self, messages):
+                        return script.pop(0)
+                return Bound()
+
+            def invoke(self, messages):
+                return AIMessage(content="Sales by year are ready.")
+
+        for p in (mock.patch.object(skills, "llm", FakeLLM()),
+                  mock.patch.dict(skills.AVAILABLE_TOOLS, {"analyze_data": analyze_data})):
+            p.start()
+            self.addCleanup(p.stop)
+
+    def test_each_tool_call_is_reported_in_order(self):
+        steps = []
+        out = skills.execute_skill("data-analysis", "sales by year", "t-steps", on_step=steps.append)
+        self.assertEqual(out["content"], "Sales by year are ready.")
+        self.assertEqual([(s["index"], s["tool"], s["status"]) for s in steps], [
+            (1, "analyze_data", "running"), (1, "analyze_data", "done"),
+            (2, "generate_file", "blocked"),           # not a tool this skill may use
+            (3, "analyze_data", "running"), (3, "analyze_data", "error"),
+        ])
+        self.assertEqual(steps[0]["summary"],
+                         "filename: sales.csv, operation: groupby_sum, column: SALES, group_by: YEAR_ID")
+        self.assertEqual({s["skill_id"] for s in steps}, {"data-analysis"})
+        self.assertEqual([s["tool_call_id"] for s in steps[::2]], ["c1", "c2", "c3"])
+        self.assertEqual(self.tool_runs, ["groupby_sum", "explode"])
+
+    def test_a_failing_callback_never_stops_the_skill(self):
+        def boom(step):
+            raise RuntimeError("listener gone")
+        out = skills.execute_skill("data-analysis", "sales by year", "t-steps", on_step=boom)
+        self.assertEqual((out["success"], out["content"]), (True, "Sales by year are ready."))
+
+    def test_summary_is_short_and_never_the_whole_content(self):
+        text = skills.step_summary({"filename": "report.pdf", "content": "word " * 500})
+        self.assertLessEqual(len(text), skills.STEP_SUMMARY_CHARS)
+        self.assertIn("content: word word", text)
+        self.assertNotIn("word " * 20, text)
+        self.assertEqual(skills.step_summary({"query": "q3\n  sales", "k": 4}), "query: q3 sales, k: 4")
+
+    def test_steps_stream_as_reasoning_events_before_the_answer(self):
+        import json as _json
+        from langchain_core.messages import HumanMessage
+        route = skill_routing.Route("data-analysis", "intent", 0.03)
+        threads_backend_touch = __import__("threads_backend")
+        threads_backend_touch.backfill([])
+        with mock.patch.object(graph_backend.skill_routing, "route", return_value=route), \
+                mock.patch.object(api, "maybe_generate_title", return_value=None):
+            events = [_json.loads(e[6:]) for e in api._stream_graph_events(
+                {"messages": [HumanMessage(content="sales by year")]}, "t-dfx115")]
+        kinds = [e["type"] for e in events]
+        steps = [e for e in events if e["type"] == "reasoning_step"]
+        self.assertEqual([(s["tool"], s["status"]) for s in steps], [
+            ("analyze_data", "running"), ("analyze_data", "done"), ("generate_file", "blocked"),
+            ("analyze_data", "running"), ("analyze_data", "error")])
+        self.assertLess(kinds.index("reasoning_step"), kinds.index("done"))
+        self.assertNotIn("tool_call", kinds)  # chat-turn tools only
+        self.assertEqual(next(e for e in events if e["type"] == "done")["full_text"], "Sales by year are ready.")
+        # Steps are not stored: the activity panel's tools stay empty.
+        threads_backend_touch.touch("t-dfx115", "sales")
+        activity = self.client.get("/api/threads/t-dfx115/activity").json()
+        self.assertEqual(activity["tools"], [])
+
+    def test_a_skill_run_outside_a_stream_has_no_writer(self):
+        self.assertIsNone(graph_backend._skill_step_writer())
+
+
 class AnalyzeDataEncodingTest(ApiTestBase):
     """DFX-114: analyze_data reads CSVs that aren't UTF-8 (Excel/Windows
     exports) instead of failing with a decode error."""

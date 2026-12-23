@@ -29,7 +29,7 @@ import sqlite3
 import uuid
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import List, Literal, NamedTuple, Optional
+from typing import Callable, List, Literal, NamedTuple, Optional
 
 import numpy as np
 import yaml
@@ -73,6 +73,9 @@ AVAILABLE_TOOLS = {
 }
 
 MAX_SKILL_STEPS = 6
+# Reasoning steps (DFX-115): how much of each tool argument a step shows.
+STEP_ARG_CHARS = 40
+STEP_SUMMARY_CHARS = 140
 # Sent when a skill is still calling tools after MAX_SKILL_STEPS (DFX-111).
 FINAL_ANSWER_PROMPT = (
     "You have used all the tool calls available for this request. Do not ask for more. "
@@ -696,9 +699,27 @@ def match_skill(user_text: str) -> Optional[tuple[str, float, str]]:
 
 # ========== Execution engine ==========
 
+def step_summary(args) -> str:
+    """A short, one-line view of a tool call's arguments for a reasoning
+    step, e.g. "operation: groupby_sum, column: SALES, group_by: YEAR_ID".
+    Long values (a generated file's content) are cut, never shown in full."""
+    if not isinstance(args, dict):
+        args = {"input": args}
+    parts = []
+    for key, value in args.items():
+        text = value if isinstance(value, str) else json.dumps(value, ensure_ascii=False, default=str)
+        text = " ".join(str(text).split())
+        if len(text) > STEP_ARG_CHARS:
+            text = text[:STEP_ARG_CHARS - 1] + "…"
+        parts.append(f"{key}: {text}")
+    summary = ", ".join(parts)
+    return summary if len(summary) <= STEP_SUMMARY_CHARS else summary[:STEP_SUMMARY_CHARS - 1] + "…"
+
+
 def execute_skill(skill_id: str, user_input: str, thread_id: str = "",
                   history: Optional[list] = None, attached_files: Optional[list[dict]] = None,
-                  message_attachments: Optional[list[dict]] = None) -> dict:
+                  message_attachments: Optional[list[dict]] = None,
+                  on_step: Optional[Callable[[dict], None]] = None) -> dict:
     """Runs a skill in isolation: loads its current PUBLISHED version
     (never a draft edit made after routing happened), binds only its
     permitted tools, runs a bounded tool loop, and logs the execution.
@@ -709,8 +730,24 @@ def execute_skill(skill_id: str, user_input: str, thread_id: str = "",
     `attached_files` (every file attached in the thread) are named in the
     system prompt and are what retrieve_documents searches. A skill that
     wasn't granted retrieve_documents gets it for the attached files only.
+    `on_step` (DFX-115) is called as each tool call starts and ends, with
+    {"skill_id", "tool_call_id", "index", "tool", "summary", "status"}:
+    status "running", then "done" / "error", or "blocked" for a tool the
+    skill may not use. A failing callback never stops the skill.
     Returns {content, skill_name, success, error}."""
     started_at = datetime.now(timezone.utc).isoformat()
+    step_index = 0
+
+    def report(tool_call: dict, index: int, status: str):
+        if on_step is None:
+            return
+        try:
+            on_step({"skill_id": skill_id, "tool_call_id": tool_call.get("id", ""), "index": index,
+                     "tool": tool_call.get("name", ""), "summary": step_summary(tool_call.get("args", {})),
+                     "status": status})
+        except Exception:
+            logging.getLogger(__name__).warning("Could not report a skill step", exc_info=True)
+
     row = _get_skill_row(skill_id)
     if row is None or row["status"] != "published" or row["current_version"] == 0:
         return {"content": f"Skill '{skill_id}' isn't published.", "skill_name": skill_id,
@@ -791,17 +828,22 @@ def execute_skill(skill_id: str, user_input: str, thread_id: str = "",
                     break
                 for tool_call in response.tool_calls:
                     tool_fn = tool_map.get(tool_call["name"])
+                    step_index += 1
                     if tool_fn is None:
                         result_text = f"Unauthorized tool requested: {tool_call['name']}"
+                        report(tool_call, step_index, "blocked")
                     else:
                         # Audit trail, as for chat's tool calls (DFX-26).
                         tool_policy_backend.record_decision(
                             tool_call["name"], "auto", "auto", thread_id=thread_id,
                             tool_call_id=tool_call.get("id", ""), args=tool_call.get("args"))
+                        report(tool_call, step_index, "running")
                         try:
                             result_text = str(tool_fn.invoke(tool_call["args"], tool_config))
+                            report(tool_call, step_index, "done")
                         except Exception as e:
                             result_text = f"Tool error: {e}"
+                            report(tool_call, step_index, "error")
                     messages.append(ToolMessage(content=result_text, tool_call_id=tool_call["id"]))
             final_message = messages[-1]
             if not isinstance(final_message, AIMessage):
