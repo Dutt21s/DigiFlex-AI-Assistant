@@ -152,11 +152,14 @@ def skill_execution_node(state: ChatState, config):
 
     # Every skill run sees the conversation so far (DFX-26).
     history = skill_routing.conversation_history(state["messages"])
-    # Skills read attached files like chat does (DFX-105).
+    # Skills read attached files like chat does (DFX-105). Each tool call the
+    # skill makes goes out on the custom stream as a reasoning step (DFX-115);
+    # it is not stored, so the activity panel stays chat-turn tools only.
     result = skills_backend.execute_skill(
         skill_id, last_human.content if last_human else "", thread_id, history=history,
         attached_files=attachments.thread_attachments(state["messages"]),
         message_attachments=attachments.attachments_of(last_human) if last_human else [],
+        on_step=_skill_step_writer(),
     )
 
     ai_msg = AIMessage(
@@ -170,6 +173,20 @@ def skill_execution_node(state: ChatState, config):
     )
     # Reset routing state so the next turn starts from a clean slate.
     return {"messages": [ai_msg], "active_skill_id": None, "active_skill_confidence": None, "active_skill_trigger": None}
+
+
+SKILL_STEP_KIND = "skill_step"
+
+
+def _skill_step_writer():
+    """Sends a skill's tool steps on LangGraph's custom stream (DFX-115);
+    None outside a graph run."""
+    try:
+        from langgraph.config import get_stream_writer
+        writer = get_stream_writer()
+    except Exception:
+        return None
+    return lambda step: writer({"kind": SKILL_STEP_KIND, **step})
 
 
 def prepare_model_input(messages, enabled_tools) -> list[BaseMessage]:

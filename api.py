@@ -28,7 +28,8 @@ from langgraph.types import Command
 from pydantic import BaseModel, ValidationError
 
 from langgraph_backend import (chatbot, delete_thread, ensure_search_indexed, ensure_threads_backfilled,
-                               index_thread_for_search, maybe_generate_title, retrieve_all_threads)
+                               index_thread_for_search, maybe_generate_title, retrieve_all_threads,
+                               SKILL_STEP_KIND)
 from documents_backend import (
     audit_stored_paths,
     clear_all_documents,
@@ -157,7 +158,14 @@ def _stream_graph_events(graph_input, thread_id: str):
     skill_streamed = False  # the skill's own model call already streamed its text
 
     try:
-        for chunk, metadata in chatbot.stream(graph_input, config=config, stream_mode="messages"):
+        for mode, payload in chatbot.stream(graph_input, config=config, stream_mode=["messages", "custom"]):
+            if mode == "custom":
+                # A skill's tool call, as a reasoning step (DFX-115). Not a
+                # tool_call event: those are chat-turn tools only.
+                if isinstance(payload, dict) and payload.get("kind") == SKILL_STEP_KIND:
+                    yield _sse("reasoning_step", **{k: v for k, v in payload.items() if k != "kind"})
+                continue
+            chunk, metadata = payload
             node = metadata.get("langgraph_node")
 
             if node == "tools":
