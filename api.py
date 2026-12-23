@@ -35,7 +35,8 @@ load_env_file()
 
 from langgraph_backend import (chatbot, delete_thread, ensure_search_indexed, ensure_threads_backfilled,
                                index_thread_for_search, maybe_generate_title, retrieve_all_threads,
-                               SKILL_STEP_KIND)
+                               SKILL_STEP_KIND, tool_status_for_thread)
+from core.tools import audit as tool_audit
 from documents_backend import (
     audit_stored_paths,
     clear_all_documents,
@@ -504,8 +505,23 @@ def threads_activity(thread_id: str):
 # ========== Tools & permissions (DFX-45) ==========
 
 @app.get("/api/tools")
-def tools_list():
+def tools_list(thread_id: Optional[str] = None):
+    """Every tool with its policy (the Tools & permissions page), plus its
+    category, where it runs, when it appears and whether it is available
+    (DFX-75). With ?thread_id=, also whether each tool is active in that
+    chat and why — a debug view."""
+    if thread_id:
+        _require_thread(thread_id)
+        return tool_policy_backend.list_tools(tool_status_for_thread(thread_id))
     return tool_policy_backend.list_tools()
+
+
+@app.get("/api/tools/events")
+def tools_events(thread_id: Optional[str] = None, limit: int = 100):
+    """The tool audit log (tool_events, DFX-75), newest first."""
+    if thread_id:
+        _require_thread(thread_id)
+    return tool_audit.list_events(thread_id=thread_id, limit=limit)
 
 
 class ToolPolicyIn(BaseModel):

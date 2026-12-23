@@ -22,6 +22,7 @@ Every variable, its default and how a bad value is treated:
 | CONTEXT_HISTORY_MAX_TOKENS | unset (model-aware budget) | non-integer or ≤ 0 → unset |
 | CONTEXT_TOOL_RESULT_MAX_TOKENS | unset (6000) | non-integer or ≤ 0 → unset |
 | DFX_TRUST_CONTEXT_HEADERS | off | only "1" turns it on |
+| ENV | production | anything but "dev" is production; ENV=dev shows dev-only tools (DFX-75) |
 """
 import os
 from dataclasses import dataclass
@@ -54,6 +55,12 @@ class Settings:
     context_history_max_tokens: Optional[int] = None
     context_tool_result_max_tokens: Optional[int] = None
     trust_context_headers: bool = False
+    env: str = "production"
+
+    @property
+    def dev_tools_enabled(self) -> bool:
+        """Dev-only tools (e.g. echo) are offered only with ENV=dev (DFX-75)."""
+        return self.env == "dev"
 
     @property
     def max_upload_bytes(self) -> int:
@@ -106,6 +113,7 @@ def get_settings(env: Optional[Mapping[str, str]] = None) -> Settings:
         context_history_max_tokens=_positive_int(env, "CONTEXT_HISTORY_MAX_TOKENS"),
         context_tool_result_max_tokens=_positive_int(env, "CONTEXT_TOOL_RESULT_MAX_TOKENS"),
         trust_context_headers=(env.get("DFX_TRUST_CONTEXT_HEADERS") or "").strip() == "1",
+        env=(env.get("ENV") or "").strip().lower() or "production",
     )
 
 

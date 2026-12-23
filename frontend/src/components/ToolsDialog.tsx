@@ -19,6 +19,7 @@ const RISK_LABEL: Record<string, string> = {
   read: "Read-only",
   write: "Makes changes",
   destructive: "Destructive",
+  internal: "Internal",
 };
 
 const DECISION_LABEL: Record<ToolDecisionRecord["decision"], string> = {

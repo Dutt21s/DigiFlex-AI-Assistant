@@ -338,6 +338,38 @@ def _m6_document_index_status(conn) -> None:
     _add_column(conn, "documents", "index_status", "TEXT")
 
 
+def _m7_tool_events(conn) -> None:
+    """One audit event per tool call (DFX-75), written by core.tools.audit.
+    tool_approval_decisions stays as the Tools page's log; the two join on
+    tool_call_id (merged in DFX-64). Kept 90 days (space_maintenance)."""
+    _run(conn, """
+        CREATE TABLE IF NOT EXISTS tool_events (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            created_at TEXT NOT NULL,
+            workspace_id TEXT NOT NULL DEFAULT 'default',
+            user_id TEXT NOT NULL DEFAULT 'default',
+            thread_id TEXT NOT NULL DEFAULT '',
+            tool_call_id TEXT NOT NULL DEFAULT '',
+            tool_name TEXT NOT NULL,
+            source TEXT NOT NULL DEFAULT 'chat',
+            risk TEXT NOT NULL DEFAULT '',
+            runs_in TEXT NOT NULL DEFAULT '',
+            policy TEXT NOT NULL DEFAULT '',
+            decision TEXT NOT NULL,
+            args_summary TEXT NOT NULL DEFAULT '',
+            status TEXT,
+            error TEXT,
+            duration_ms INTEGER,
+            output_chars INTEGER,
+            truncated INTEGER NOT NULL DEFAULT 0
+        );
+        CREATE INDEX IF NOT EXISTS tool_events_by_owner
+            ON tool_events (workspace_id, user_id, thread_id, created_at);
+        CREATE INDEX IF NOT EXISTS tool_events_by_call ON tool_events (tool_call_id);
+        CREATE INDEX IF NOT EXISTS tool_events_by_time ON tool_events (created_at);
+    """)
+
+
 MIGRATIONS: list[tuple[int, str, Callable]] = [
     (1, "base tables", _m1_base_tables),
     (2, "scope by user and workspace", _m2_scope_by_user_and_workspace),
@@ -345,6 +377,7 @@ MIGRATIONS: list[tuple[int, str, Callable]] = [
     (4, "chat search index", _m4_chat_search_index),
     (5, "skill search index and routing log", _m5_skill_routing),
     (6, "document index status", _m6_document_index_status),
+    (7, "tool audit events", _m7_tool_events),
 ]
 
 

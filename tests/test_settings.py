@@ -23,7 +23,7 @@ from core import settings as cs  # noqa: E402
 
 VARS = ["OPENAI_API_KEY", "GROQ_API_KEY", "DFX_ROUTER_MODEL", "NEO4J_URI", "NEO4J_USERNAME", "NEO4J_PASSWORD",
         "NEO4J_DATABASE", "MAX_UPLOAD_MB", "MAX_OCR_PAGES", "OCR_TIMEOUT_S", "ATTACHMENT_INLINE_MAX_TOKENS",
-        "CONTEXT_HISTORY_MAX_TOKENS", "CONTEXT_TOOL_RESULT_MAX_TOKENS", "DFX_TRUST_CONTEXT_HEADERS"]
+        "CONTEXT_HISTORY_MAX_TOKENS", "CONTEXT_TOOL_RESULT_MAX_TOKENS", "DFX_TRUST_CONTEXT_HEADERS", "ENV"]
 
 
 class SettingsTest(unittest.TestCase):
@@ -40,7 +40,7 @@ class SettingsTest(unittest.TestCase):
                "NEO4J_USERNAME": "u", "NEO4J_PASSWORD": "p", "NEO4J_DATABASE": "db", "MAX_UPLOAD_MB": "0.5",
                "MAX_OCR_PAGES": "7", "OCR_TIMEOUT_S": "9", "ATTACHMENT_INLINE_MAX_TOKENS": "1000",
                "CONTEXT_HISTORY_MAX_TOKENS": "64000", "CONTEXT_TOOL_RESULT_MAX_TOKENS": "500",
-               "DFX_TRUST_CONTEXT_HEADERS": "1"}
+               "DFX_TRUST_CONTEXT_HEADERS": "1", "ENV": "dev"}
         self.assertEqual(set(env), set(VARS))  # the docstring table and this list stay complete
         s = cs.get_settings(env)
         self.assertEqual(
@@ -49,6 +49,9 @@ class SettingsTest(unittest.TestCase):
              s.context_history_max_tokens, s.context_tool_result_max_tokens, s.trust_context_headers,
              s.neo4j_configured),
             ("sk-a", "gq", "m", "neo4j://x", "u", "p", "db", 512 * 1024, 7, 9, 1000, 64000, 500, True, True))
+        self.assertEqual((s.env, s.dev_tools_enabled), ("dev", True))
+        self.assertFalse(cs.get_settings({"ENV": "production"}).dev_tools_enabled)
+        self.assertFalse(cs.get_settings({}).dev_tools_enabled)
 
     def test_bad_values_fall_back_to_defaults(self):
         for bad in ("", "  ", "lots", "-3", "0"):

@@ -1,0 +1,107 @@
+"""
+Every built-in tool, defined once (DFX-75).
+
+The tool functions themselves still live in their old modules
+(shared_backend, file_gen_backend); these specs only point to them, and load
+them when needed. Moving them into core/tools/ is DFX-17's job.
+
+To add a tool, use the /new-tool Claude Code command, or: write the function
+(a LangChain @tool, no side effects at import) and register a ToolSpec here.
+"""
+import re
+
+from core.tools.registry import ToolSpec, register
+
+# The exact line retrieve_documents writes after each passage. Only these
+# lines count, never text inside a passage (an upload could contain
+# "(📄 x.csv)" to switch tools on).
+_CITATION_LINE = re.compile(
+    r"^\[Citation tag for this content — copy it exactly, right after the sentence that uses it: "
+    r"\(📄 ([^)\n]+?)\)\]$")
+_TAG_LINE = re.compile(r"^\(📄 ([^)\n]+?)\)$")
+
+
+def _cited_file_types(args: dict, output: str):
+    """File types of the documents a retrieve_documents result cites: each
+    passage's opening tag line and closing citation line must name the same
+    file."""
+    for chunk in output.split("\n\n---\n\n"):
+        lines = chunk.split("\n")
+        if len(lines) < 2:
+            continue
+        opening = _TAG_LINE.match(lines[0])
+        # The tool's closing line is the last citation line of the passage
+        # (a note may follow the final passage).
+        closings = [m for m in (_CITATION_LINE.match(line) for line in lines[1:]) if m]
+        closing = closings[-1] if closings else None
+        if opening and closing and opening.group(1) == closing.group(1) and "." in opening.group(1):
+            yield opening.group(1).rsplit(".", 1)[1]
+
+
+register(ToolSpec(
+    name="web_search",
+    label="Web search",
+    description="Searches the web for current information.",
+    loader="shared_backend:search_tool",
+    category="web",
+    risk="read",
+    runs_in="server",
+    prompt=("web_search — for current events, facts, or anything you're not "
+            "confident about from your own knowledge."),
+    surfaces=frozenset({"chat", "skill"}),
+    timeout_s=30,
+    max_output_tokens=8_000,
+    citation="web",
+))
+
+register(ToolSpec(
+    name="retrieve_documents",
+    label="Search your files",
+    description="Looks up passages in documents you've uploaded to Space.",
+    loader="shared_backend:retrieve_documents",
+    category="files",
+    risk="read",
+    runs_in="server",
+    prompt=("retrieve_documents — for anything that could be found in files "
+            "the user has uploaded (PDFs, Word docs, spreadsheets, slides, "
+            "images)."),
+    surfaces=frozenset({"chat", "skill"}),
+    reports_file_types=_cited_file_types,
+    timeout_s=60,
+    max_output_tokens=20_000,
+    citation="document",
+))
+
+register(ToolSpec(
+    name="analyze_data",
+    label="Analyze data",
+    description="Runs read-only analysis over uploaded spreadsheets (used by skills).",
+    loader="shared_backend:analyze_data",
+    category="data",
+    risk="read",
+    runs_in="server",
+    # Exactly as before DFX-75: always available, used by skills only. The
+    # CSV analyzer that appears after a CSV is read is DFX-84 (DuckDB).
+    surfaces=frozenset({"skill"}),
+    timeout_s=120,
+    max_output_tokens=8_000,
+))
+
+register(ToolSpec(
+    name="generate_file",
+    label="Create files",
+    description="Creates a downloadable file (PDF, DOCX, XLSX, PPTX, …) on the server.",
+    loader="file_gen_backend:generate_file",
+    category="files",
+    risk="write",
+    runs_in="server",
+    prompt=("generate_file — create a downloadable file (PDF, DOCX, XLSX, "
+            "PPTX, HTML, CSV, TXT, or ZIP) whenever the user asks to create, "
+            "export, save, or download any document. Always call this tool "
+            "when the user wants a file — never say you can't create files. "
+            "The tool returns a markdown download link; include it verbatim "
+            "in your reply so the user can click it."),
+    surfaces=frozenset({"chat", "skill"}),
+    timeout_s=120,
+    max_output_tokens=4_000,
+))
