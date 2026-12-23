@@ -46,11 +46,6 @@ dependencies = [
     "neo4j>=6.4.1",
 ]
 
-[project.optional-dependencies]
-# The old Streamlit UI (streamlit_frontend.py), until DFX-17 retires it:
-#   uv sync --extra streamlit
-streamlit = ["streamlit>=1.69.0"]
-
 [dependency-groups]
 dev = ["pytest>=8"]
 

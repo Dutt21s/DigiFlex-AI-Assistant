@@ -1,5 +1,5 @@
 """
-FastAPI layer over the existing LangGraph/Streamlit backend modules.
+FastAPI layer over the LangGraph backend modules.
 
 Drop this file into the SAME folder as shared_backend.py, langgraph_backend.py,
 documents_backend.py, kg_backend.py, skills_backend.py
@@ -26,6 +26,12 @@ from fastapi.staticfiles import StaticFiles
 from langchain_core.messages import AIMessage, HumanMessage, ToolMessage
 from langgraph.types import Command
 from pydantic import BaseModel, ValidationError
+
+# Settings come from the environment; load .env once, before any project
+# module reads a setting (DFX-133). Variables already set win.
+from core.settings import load_env_file
+
+load_env_file()
 
 from langgraph_backend import (chatbot, delete_thread, ensure_search_indexed, ensure_threads_backfilled,
                                index_thread_for_search, maybe_generate_title, retrieve_all_threads,

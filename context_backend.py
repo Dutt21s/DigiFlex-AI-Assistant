@@ -17,11 +17,12 @@ the model input and the model answered with nothing. This module replaces it:
 Token counts use langchain's count_tokens_approximately (~4 chars per token),
 the same counter the previous trimmer used.
 """
-import os
 from typing import Optional
 
 from langchain_core.messages import AIMessage, BaseMessage, HumanMessage, ToolMessage
 from langchain_core.messages.utils import count_tokens_approximately
+
+from core.settings import get_settings
 
 # History budget (tokens) per chat model. It is well under each model's
 # context window so the system prompt and the reply always fit.
@@ -35,20 +36,10 @@ CHARS_PER_TOKEN = 4  # matches count_tokens_approximately's default
 TRUNCATION_MARKER = "[truncated: about {omitted} more tokens of this tool result were omitted]"
 
 
-def _env_int(name: str) -> Optional[int]:
-    raw = os.getenv(name, "").strip()
-    if not raw:
-        return None
-    try:
-        value = int(raw)
-    except ValueError:
-        return None
-    return value if value > 0 else None
-
-
 def history_max_tokens(model: Optional[str] = None) -> int:
-    """Token budget for the conversation history sent to `model`."""
-    override = _env_int("CONTEXT_HISTORY_MAX_TOKENS")
+    """Token budget for the conversation history sent to `model`
+    (CONTEXT_HISTORY_MAX_TOKENS overrides it, via core.settings)."""
+    override = get_settings().context_history_max_tokens
     if override:
         return override
     return MODEL_CONTEXT_BUDGETS.get(model or "", DEFAULT_HISTORY_MAX_TOKENS)
@@ -56,7 +47,7 @@ def history_max_tokens(model: Optional[str] = None) -> int:
 
 def tool_result_max_tokens() -> int:
     """Largest a single tool result may be in the model input."""
-    return _env_int("CONTEXT_TOOL_RESULT_MAX_TOKENS") or DEFAULT_TOOL_RESULT_MAX_TOKENS
+    return get_settings().context_tool_result_max_tokens or DEFAULT_TOOL_RESULT_MAX_TOKENS
 
 
 def count_tokens(messages: list[BaseMessage]) -> int:

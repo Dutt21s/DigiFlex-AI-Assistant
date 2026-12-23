@@ -23,6 +23,8 @@ import time
 from pathlib import Path
 from typing import Callable
 
+from core.settings import get_settings
+
 log = logging.getLogger(__name__)
 
 # Pages with less text than this are treated as scanned and OCR'd.
@@ -30,22 +32,15 @@ MIN_PAGE_TEXT_CHARS = 25
 EXTRACT_DIR = "extracted_md"
 
 
-def _env_int(name: str, default: int) -> int:
-    try:
-        value = int(os.environ.get(name, ""))
-    except ValueError:
-        return default
-    return value if value > 0 else default
-
-
 def max_ocr_pages() -> int:
-    """Scanned pages OCR'd per file; later ones are noted as not read."""
-    return _env_int("MAX_OCR_PAGES", 50)
+    """Scanned pages OCR'd per file; later ones are noted as not read
+    (MAX_OCR_PAGES, via core.settings)."""
+    return get_settings().max_ocr_pages
 
 
 def ocr_timeout_s() -> int:
-    """Seconds of OCR allowed per page."""
-    return _env_int("OCR_TIMEOUT_S", 30)
+    """Seconds of OCR allowed per page (OCR_TIMEOUT_S, via core.settings)."""
+    return get_settings().ocr_timeout_s
 
 
 # No image above this many pixels is decoded (about 12,000 × 7,500, far

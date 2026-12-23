@@ -9,10 +9,11 @@ paths are always scoped without threading a parameter through every call.
 ContextVars follow a request into FastAPI's thread pool and LangGraph's tool
 threads, since both copy the context when they start work.
 """
-import os
 import re
 from contextvars import ContextVar
 from dataclasses import dataclass
+
+from core.settings import get_settings
 
 DEFAULT_USER_ID = "default"
 DEFAULT_WORKSPACE_ID = "default"
@@ -66,4 +67,4 @@ def headers_allowed() -> bool:
     """Tests (and local multi-user checks) may pick the user with the
     X-User-Id / X-Workspace-Id headers. Off by default: until real sign-in
     exists, honouring them would let any caller act as anyone."""
-    return os.getenv("DFX_TRUST_CONTEXT_HEADERS", "").strip() == "1"
+    return get_settings().trust_context_headers

@@ -34,26 +34,28 @@ START → skill_router ─┬─ skill_execution → END          (a skill answe
 | `db.py` | The only way into SQLite (`chatbot.db`): `db.connect()`, numbered `MIGRATIONS` (backup before each) |
 | `request_context.py` / `storage.py` / `safe_paths.py` | Per-user context; `data/{workspace}/{user}/{uploads,extracted,generated}`; path/name safety |
 | `kg_backend.py` | Knowledge graph (Neo4j, optional) |
-| `streamlit_frontend.py` | Legacy UI — being retired (DFX-133) |
+| `core/` | New home for backend code, no import-time side effects: `core/settings.py` (every env var, defaults; `get_settings()`), `core/tools/` (tool registry, DFX-75) |
 
 **Frontend:** `App.tsx` owns chat state and the SSE loop; `api.ts` (fetch + SSE
 parser); `types.ts` (`ChatEvent` union lists every stream event: `token`, `status`,
 `tool_call`, `skill_selected`, `reasoning_step`, `interrupt`, `done`, `error`);
 components in `frontend/src/components/`. Unknown event types are ignored.
 
-**Configuration and data:** settings come from `.env` in the repo root (keys and every
-variable are listed in README §1; never commit it). `chatbot.db` (all tables + the
+**Configuration and data:** read settings only through `core.settings.get_settings()`
+(it lists every variable and its default; add new ones there). Values come from the
+environment and `.env` in the repo root (loaded once by `api.py`; never commit it). `chatbot.db` (all tables + the
 LangGraph checkpoints) and `faiss_index/` live in the folder the API runs from (the repo
 root). The FAISS index is one shared index; every chunk carries `workspace_id`,
 `user_id` and `file_id`, and searches filter on the current user.
 
 **Where things are heading (Sprint 2):** a tool registry in `core/tools/` (DFX-75)
-with one `ToolSpec` contract; DFX-133 creates `core/` and central settings.
+with one `ToolSpec` contract; the rest of the backend moves into `core/` with
+dependency injection in DFX-17.
 
 ## Commands
 
 ```bash
-uv sync --inexact --extra streamlit          # dev venv (see "Python environment")
+uv sync --inexact                            # dev venv (see "Python environment")
 uv run uvicorn api:app --reload --port 8000  # API
 cd frontend && npm run dev                   # UI on :5173 (proxies /api → :8000)
 

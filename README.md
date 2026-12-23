@@ -37,8 +37,11 @@ Python 3.14 and [uv](https://docs.astral.sh/uv/). Dependencies live in
 
 ```bash
 uv sync                          # creates .venv with everything the API needs
-uv sync --extra streamlit        # also the legacy Streamlit UI (step 4)
 ```
+
+Settings are read from environment variables (and `.env`, loaded at API
+start-up) in one place, `core/settings.py`, which lists every variable with
+its default.
 
 OCR of scanned PDFs and images needs the Tesseract binary
 (`brew install tesseract`, or `apt install tesseract-ocr`).
@@ -73,16 +76,8 @@ Open the printed URL — usually `http://127.0.0.1:5173`. The Vite dev
 server proxies `/api/*` to `http://127.0.0.1:8000`, so **both processes
 must be running** during development.
 
-### 4. (Optional) Legacy Streamlit UI
-
-Kept as a working fallback. It shares the same `chatbot.db` and
-`uploaded_docs/`, so nothing conflicts with the React version running
-alongside it.
-
-```bash
-uv sync --extra streamlit
-uv run streamlit run streamlit_frontend.py
-```
+The old Streamlit UI was retired in DFX-133; the React app above is the
+only frontend.
 
 ---
 

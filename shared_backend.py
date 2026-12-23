@@ -11,6 +11,7 @@ from langchain_community.vectorstores import FAISS
 from langchain_huggingface import HuggingFaceEmbeddings
 from langchain_text_splitters import Language, RecursiveCharacterTextSplitter
 from dotenv import load_dotenv
+from core.settings import get_settings
 from pathlib import Path
 import pandas as pd
 import shutil
@@ -37,7 +38,7 @@ llm = ChatOpenAI(
 # choice among the top 5 skills). A small, fast model: on the labelled cases
 # gpt-4.1-mini routed 26/26 in ~1.0 s per call (gpt-6-luna ~1.3 s).
 # DFX_ROUTER_MODEL overrides it.
-ROUTER_MODEL = os.getenv("DFX_ROUTER_MODEL", "gpt-4.1-mini")
+ROUTER_MODEL = get_settings().router_model
 router_llm = ChatOpenAI(
     model=ROUTER_MODEL,
     max_tokens=300,
