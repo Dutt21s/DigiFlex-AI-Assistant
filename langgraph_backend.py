@@ -5,6 +5,7 @@ from langchain_core.messages import BaseMessage, HumanMessage, AIMessage, System
 from langgraph.checkpoint.sqlite import SqliteSaver
 from langgraph.graph.message import add_messages
 from datetime import datetime
+from zoneinfo import ZoneInfo
 import logging
 import re
 import sqlite3
@@ -19,6 +20,7 @@ import threads_backend
 import db
 import attachments
 from core.tools import registry, runner
+from core.settings import get_settings
 from core.tools.registry import ToolContext
 
 # Chat's tools come from the tool registry (core/tools/specs.py, DFX-75).
@@ -69,7 +71,8 @@ def _prompt_for(tool) -> str:
 
 
 def build_system_prompt(enabled_tools=None, attached_files=None, mentioned_files=()) -> SystemMessage:
-    today = datetime.now().strftime("%A, %B %d, %Y")
+    # The date in the user's time zone, as current_time reports it (DFX-79).
+    today = datetime.now(ZoneInfo(get_settings().timezone)).strftime("%A, %B %d, %Y")
     enabled = enabled_tools if enabled_tools is not None else active_tools()
     names = [t.name for t in enabled]
     # Only tools the user turned off are named as off; a tool that appears

@@ -105,3 +105,33 @@ register(ToolSpec(
     timeout_s=120,
     max_output_tokens=4_000,
 ))
+
+register(ToolSpec(
+    name="current_time",
+    label="Current time",
+    description="Tells the current date and time, in the default time zone or any other.",
+    loader="core.tools.utilities:current_time",
+    category="utility",
+    risk="read",
+    runs_in="server",
+    prompt=("current_time — for the current time or date anywhere (e.g. "
+            "\"what time is it in London?\"). Never guess the time; pass an "
+            "IANA time zone such as Europe/London, or none for the default zone."),
+    surfaces=frozenset({"chat", "skill"}),
+    timeout_s=5,
+    max_output_tokens=200,
+))
+
+register(ToolSpec(
+    name="echo",
+    label="Echo",
+    description="Returns its input unchanged. For development and tests only.",
+    loader="core.tools.utilities:echo",
+    category="utility",
+    risk="internal",
+    runs_in="server",
+    surfaces=frozenset({"chat"}),
+    dev_only=True,  # ENV=dev only (DFX-79); absent from production tool lists
+    timeout_s=5,
+    max_output_tokens=2_000,
+))
