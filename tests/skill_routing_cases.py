@@ -41,6 +41,9 @@ CASES: list[tuple[str, str | None]] = [
     ("tell me a joke", None),
     ("convert 5 km to miles", None),
     ("How do I reverse a list in Python?", None),
+    # Mentions a PDF or a spreadsheet but asks for no file (DFX-145): must not be diverted to chat.
+    ("What does the PDF I uploaded say about the refund policy?", "document-analysis"),
+    ("Analyse the Excel file I uploaded and tell me which region sold the most", "data-analysis"),
 ]
 
 
@@ -53,4 +56,15 @@ ATTACHMENT_CASES: list[tuple[str, list[str], str | None]] = [
     ("what does this contract say about termination?", ["supplier_contract.pdf"], "document-analysis"),
     ("make this email sound more professional", ["draft_email.txt"], "content-writing"),
     ("thanks!", ["q3_sales.csv"], None),
+]
+
+
+# File requests (DFX-145): (message, the skill that should make the file when
+# "Create files" may run without asking). With "Ask first" every one of these
+# goes to chat (None), which can show the approval card.
+FILE_CASES: list[tuple[str, str]] = [
+    ("make a pdf on GenAI learning path", "content-writing"),
+    ("Write a cover letter for a data analyst role and give it to me as a Word document", "content-writing"),
+    ("Create a PDF report on whether we should expand into the European market", "business-strategy"),
+    ("Research the EV charging market and give me the findings as a PDF", "web-research"),
 ]

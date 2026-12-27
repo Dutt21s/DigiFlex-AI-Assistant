@@ -8,9 +8,10 @@ status: published
 source: platform
 owner: platform
 visibility: public
-version: 1
+version: 2
 tools:
 - retrieve_documents
+- generate_file
 knowledge_sources: []
 example_prompts:
 - Summarize this document for me.
@@ -29,3 +30,4 @@ You are a document analysis specialist. Use the `retrieve_documents` tool to sea
 - When summarizing, organize the summary around the document's actual structure (sections, headings) rather than a generic template.
 - Always cite which file a piece of information came from, using the citation tag `retrieve_documents` gives you, copied exactly.
 - If nothing relevant is found, say so plainly rather than guessing.
+- If the user asks for a file (PDF, Word, Excel, slides, CSV or similar), write the complete content, create it with the `generate_file` tool, and include the download link it returns in your answer. Otherwise answer in the chat.

@@ -1330,6 +1330,93 @@ class SkillRoutingTest(unittest.TestCase):
     def ids(self, query):
         return [c["skill_id"] for c in skills.hybrid_search(query, 5)]
 
+    # ---- file requests (DFX-145) ----
+
+    def file_pick(self, skill_id, follow_up=False):
+        return skill_routing.Choice(intent="make a pdf", follow_up=follow_up, small_talk=False,
+                                    skill_id=skill_id, wants_file=True, reason="writing task")
+
+    def test_a_file_request_goes_to_a_skill_that_can_create_files(self):
+        import tool_policy_backend
+        tool_policy_backend.set_policy("generate_file", "auto")
+        self.choice = self.file_pick("content-writing")
+        r = self.route("make a pdf on GenAI learning path")
+        self.assertEqual((r.skill_id, r.trigger), ("content-writing", "intent"))
+
+    def test_with_ask_first_a_file_request_goes_to_chat_for_the_approval_card(self):
+        import tool_policy_backend
+        tool_policy_backend.set_policy("generate_file", "ask")
+        self.choice = self.file_pick("content-writing")
+        r = self.route("make a pdf on GenAI learning path")
+        self.assertIsNone(r.skill_id)
+        self.assertIn("file requested", r.reason)
+        log = skill_routing.recent_decisions(1)[0]
+        self.assertIsNone(log["chosen_skill_id"])
+        self.assertIn("file requested", log["reason"])
+
+    def test_a_file_request_to_a_skill_without_generate_file_goes_to_chat(self):
+        import tool_policy_backend
+        tool_policy_backend.set_policy("generate_file", "auto")
+        skills.create_skill("Plain Writer", "Writes polished prose.", "Writing", "Write it.", tools=[])
+        skills.publish_skill("plain-writer")
+        skills.rebuild_skills_index()
+        with mock.patch.object(skills, "hybrid_search", return_value=[
+                {"skill_id": "plain-writer", "fused": 0.03, "keyword_score": 1, "keyword_rank": 1,
+                 "semantic_score": 0.5, "semantic_rank": 1}]):
+            self.choice = self.file_pick("plain-writer")
+            r = self.route("write it as a word document")
+        self.assertIsNone(r.skill_id)
+
+    def test_a_follow_up_asking_for_a_file_goes_to_chat_if_the_skill_cant(self):
+        import tool_policy_backend
+        tool_policy_backend.set_policy("generate_file", "ask")
+        self.choice = self.file_pick("none", follow_up=True)
+        r = self.route("now make that a pdf", previous_skill_id="content-writing")
+        self.assertIsNone(r.skill_id)
+        tool_policy_backend.set_policy("generate_file", "auto")
+        r = self.route("now make that a pdf", previous_skill_id="content-writing")
+        self.assertEqual((r.skill_id, r.trigger), ("content-writing", "follow_up"))
+
+    def test_an_explicit_skill_wins_even_for_a_file_request(self):
+        import tool_policy_backend
+        tool_policy_backend.set_policy("generate_file", "ask")
+        r = self.route("#content-writing make a pdf on onboarding")
+        self.assertEqual((r.skill_id, r.trigger), ("content-writing", "explicit"))
+
+    def test_without_the_routing_model_a_file_request_still_avoids_a_skill_that_cant(self):
+        import tool_policy_backend
+        tool_policy_backend.set_policy("generate_file", "ask")
+        self.choice = RuntimeError("routing model down")
+        with mock.patch.object(skills, "match_skill", return_value=("content-writing", 0.8)):
+            r = self.route("make a pdf on GenAI learning path")
+            self.assertIsNone(r.skill_id)
+            self.assertIn("file requested", r.reason)
+            r = self.route("write a linkedin post about our launch")           # no file: unchanged
+            self.assertEqual((r.skill_id, r.trigger), ("content-writing", "fallback"))
+        tool_policy_backend.set_policy("generate_file", "auto")
+        with mock.patch.object(skills, "match_skill", return_value=("content-writing", 0.8)):
+            self.assertEqual(self.route("make a pdf on GenAI learning path").skill_id, "content-writing")
+
+    def test_can_create_files_follows_the_registry_and_the_users_scope(self):
+        import tool_policy_backend
+        from core.tools import registry
+        tool_policy_backend.set_policy("generate_file", "auto")
+        self.assertTrue(skills.can_create_files("content-writing"))
+        spec = registry.get("generate_file")
+        unavailable = registry.ToolSpec(**{**spec.__dict__, "availability": lambda ctx: "storage is full"})
+        registry.register(unavailable, replace=True)
+        self.addCleanup(lambda: registry.register(spec, replace=True))
+        self.assertFalse(skills.can_create_files("content-writing"))
+        registry.register(spec, replace=True)
+        with mock.patch.object(skills, "_get_skill_row", return_value=None):   # not visible to this user
+            self.assertFalse(skills.can_create_files("content-writing"))
+
+    def test_requests_without_a_file_are_unchanged(self):
+        import tool_policy_backend
+        tool_policy_backend.set_policy("generate_file", "ask")
+        self.choice = self.pick("content-writing")
+        self.assertEqual(self.route("write a linkedin post about our launch").skill_id, "content-writing")
+
     # ---- search ----
 
     def test_hybrid_search_ranks_the_labelled_cases(self):
@@ -2122,9 +2209,42 @@ class SkillContextAndFilesTest(unittest.TestCase):
     def test_skills_without_the_permission_cant_create_files(self):
         import tool_policy_backend
         tool_policy_backend.set_policy("generate_file", "auto")
-        skills.execute_skill("content-writing", "write it as a file", "t")
+        skills.create_skill("Plain Writer", "Writes text only.", "Writing", "Write the text.", tools=[])
+        skills.publish_skill("plain-writer")
+        skills.execute_skill("plain-writer", "write it as a file", "t")
         self.assertEqual(self.bound, [])
         self.assertNotIn("generate_file", self.sent[0][0].content)
+        self.assertFalse(skills.can_create_files("plain-writer"))
+
+    def test_built_in_writing_skill_delivers_a_requested_pdf(self):
+        """DFX-145: "make a pdf on …" routed to Content Writing creates the file."""
+        import re
+        import tool_policy_backend
+        from langchain_core.messages import AIMessage
+        tool_policy_backend.set_policy("generate_file", "auto")
+        self.assertTrue(skills.can_create_files("content-writing"))
+        self.script = [AIMessage(content="", tool_calls=[{"name": "generate_file", "id": "g1", "args": {
+            "file_type": "pdf", "filename": "genai_learning_path", "content": "# GenAI learning path\nWeek 1: basics"}}])]
+        out = skills.execute_skill("content-writing", "make a pdf on GenAI learning path", "t-pdf")
+        self.assertEqual(self.bound, [["generate_file"]])
+        self.assertIn(skills.FILE_INSTRUCTION, self.sent[0][0].content)
+        link = re.search(r"\((/api/generated/([^)]+\.pdf))\)", out["content"])
+        self.assertIsNotNone(link, out["content"])
+        self.assertTrue(os.path.isfile(os.path.join(GENERATED_DIR, link.group(2))))
+
+    def test_every_built_in_skill_can_create_files_when_allowed(self):
+        import tool_policy_backend
+        for spec in skills._PLATFORM_SKILLS:
+            self.assertIn("generate_file", spec["tools"], spec["id"])
+            self.assertTrue(spec["body"].endswith(skills.FILE_INSTRUCTION), spec["id"])
+        tool_policy_backend.set_policy("generate_file", "auto")
+        self.assertTrue(all(skills.can_create_files(s["id"]) for s in skills._PLATFORM_SKILLS))
+        tool_policy_backend.set_policy("generate_file", "ask")          # skills can't show an approval card
+        self.assertFalse(any(skills.can_create_files(s["id"]) for s in skills._PLATFORM_SKILLS))
+        skills.disable_skill("content-writing")
+        tool_policy_backend.set_policy("generate_file", "auto")
+        self.assertFalse(skills.can_create_files("content-writing"))
+        self.assertFalse(skills.can_create_files(None))
 
     def test_an_ask_first_read_tool_no_longer_runs_unapproved_in_a_skill(self):
         import tool_policy_backend
@@ -2476,7 +2596,7 @@ class PlatformSkillUpgradeTest(unittest.TestCase):
     def test_an_untouched_old_skill_is_upgraded_once(self):
         self.assertEqual(self.published_tools(), ["web_search"])
         self.assertEqual(skills.upgrade_platform_skills(), ["web-research"])
-        self.assertEqual(self.published_tools(), ["web_fetch", "web_search"])
+        self.assertEqual(self.published_tools(), ["generate_file", "web_fetch", "web_search"])
         self.assertEqual([v[0] for v in self.versions()], [1, 2])          # version 1 kept
         with open(skills._file_path_for("platform", "web-research"), encoding="utf-8") as f:
             draft = f.read()
@@ -2588,7 +2708,7 @@ class PlatformSkillUpgradeTest(unittest.TestCase):
         self.assertNotIn("web_fetch", self.file_text())
         self.assertEqual(skills.upgrade_platform_skills(), [])           # the next start repairs it
         self.assertIn("web_fetch", self.file_text())
-        self.assertEqual(self.published_tools(), ["web_fetch", "web_search"])
+        self.assertEqual(self.published_tools(), ["generate_file", "web_fetch", "web_search"])
         leftovers = [f for f in os.listdir(os.path.dirname(skills._file_path_for("platform", "web-research")))
                      if f.endswith(".tmp")]
         self.assertEqual(leftovers, [])
@@ -2616,6 +2736,52 @@ class PlatformSkillUpgradeTest(unittest.TestCase):
         self.assertEqual([v[0] for v in self.versions()], [1])            # no version added
         self.assertEqual(self.file_text(), before)                        # file untouched
 
+    def test_upgrade_runs_when_git_already_checked_out_the_new_files(self):
+        """DFX-145 review: the new SKILL.md files are committed, so a checkout
+        puts them in place before the app starts. They must not be taken for
+        the user's drafts."""
+        conn = db.connect()
+        try:
+            conn.execute("DELETE FROM skill_versions")
+            conn.execute("DELETE FROM skill_tool_permissions")
+            conn.execute("DELETE FROM skills")
+            conn.commit()
+        finally:
+            conn.close()
+        with mock.patch.object(skills, "_PLATFORM_SKILLS", list(skills._PLATFORM_SKILLS_BEFORE_FILES)):
+            skills.ensure_platform_skills_seeded()
+        for spec in skills._PLATFORM_SKILLS:  # what `git checkout` writes
+            meta, _ = skills.split_frontmatter(open(skills._file_path_for("platform", spec["id"])).read())
+            meta.update({f: spec[f] for f in skills._REVISION_FIELDS})
+            with open(skills._file_path_for("platform", spec["id"]), "w", encoding="utf-8") as f:
+                f.write(skills.compose_skill_md(meta, spec["body"]))
+        with self.assertNoLogs("skills_backend", level="WARNING"):
+            upgraded = skills.upgrade_platform_skills()
+        self.assertEqual(sorted(upgraded), sorted(s["id"] for s in skills._PLATFORM_SKILLS))
+        self.assertIn("generate_file", skills.get_skill("content-writing")["tools"])
+
+    def test_existing_installs_get_file_creation_in_every_built_in_skill(self):
+        """DFX-145: an install seeded before file creation (every skill at its
+        earlier revision) is upgraded at start-up."""
+        conn = db.connect()
+        try:
+            conn.execute("DELETE FROM skill_versions")
+            conn.execute("DELETE FROM skill_tool_permissions")
+            conn.execute("DELETE FROM skills")
+            conn.commit()
+        finally:
+            conn.close()
+        before = {s["id"]: s for s in skills._PLATFORM_SKILLS_BEFORE_FILES}
+        with mock.patch.object(skills, "_PLATFORM_SKILLS", list(skills._PLATFORM_SKILLS_BEFORE_FILES)):
+            skills.ensure_platform_skills_seeded()
+        self.assertNotIn("generate_file", skills.get_skill("content-writing")["tools"])
+        upgraded = skills.upgrade_platform_skills()
+        self.assertEqual(sorted(upgraded), sorted(before))
+        for slug in before:
+            self.assertIn("generate_file", skills.get_skill(slug)["tools"], slug)
+        with self.assertNoLogs("skills_backend", level="WARNING"):
+            self.assertEqual(skills.upgrade_platform_skills(), [])
+
     def test_a_fresh_install_seeds_the_current_revision(self):
         conn = db.connect()
         try:
@@ -2625,7 +2791,7 @@ class PlatformSkillUpgradeTest(unittest.TestCase):
         finally:
             conn.close()
         skills.ensure_platform_skills_seeded()
-        self.assertEqual(self.published_tools(), ["web_fetch", "web_search"])
+        self.assertEqual(self.published_tools(), ["generate_file", "web_fetch", "web_search"])
         with self.assertNoLogs("skills_backend", level="WARNING"):
             self.assertEqual(skills.upgrade_platform_skills(), [])
 
