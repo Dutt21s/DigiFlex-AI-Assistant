@@ -19,7 +19,7 @@ import context_backend
 import threads_backend
 import db
 import attachments
-from core.tools import registry, runner
+from core.tools import registry, runner, web_fetch
 from core.settings import get_settings
 from core.tools.registry import ToolContext
 
@@ -445,6 +445,8 @@ def tools_node(state: ChatState, config):
 
     # In a thread with attached files, retrieve_documents searches only them.
     config = attachments.scope_config(config, messages)
+    # web_fetch opens only links from this conversation (DFX-76).
+    config = web_fetch.config_with_urls(config, messages)
     results, read_types = [], set()
     for tc in messages[ai_idx].tool_calls:
         if tc["id"] in answered:

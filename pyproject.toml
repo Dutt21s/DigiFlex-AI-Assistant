@@ -26,6 +26,9 @@ dependencies = [
     "langchain-text-splitters>=1.1.2",
     "tiktoken>=0.14.0",           # token-based text splitting
     "ddgs>=9.16.1",               # web_search
+    "trafilatura>=2.4.0",         # web_fetch: main-content extraction (DFX-76)
+    "lxml>=6.2.1",                # web_fetch: HTML fallback extraction (DFX-76)
+    "urllib3>=2.7.0",             # web_fetch: connections pinned to a checked IP (DFX-76)
     # Search index (RAG)
     "langchain-huggingface>=1.2.2",
     "sentence-transformers>=6.3.0",

@@ -40,7 +40,7 @@ from shared_backend import llm, embeddings, load_attachment_text, space_file_nam
 import attachments
 import context_backend
 import tool_policy_backend
-from core.tools import registry, runner
+from core.tools import registry, runner, web_fetch
 import db
 import request_context
 
@@ -819,6 +819,7 @@ def execute_skill(skill_id: str, user_input: str, thread_id: str = "",
         latest = HumanMessage(content=user_input,
                               additional_kwargs={"attachments": message_attachments} if message_attachments else {})
         system = SystemMessage(content=system_text)
+        raw_conversation = [*(history or []), latest]
         conversation = context_backend.build_model_input(
             attachments.expand_messages([*(history or []), latest], load_attachment_text),
             max_tokens=context_backend.history_max_tokens(getattr(llm, "model_name", None)),
@@ -850,7 +851,11 @@ def execute_skill(skill_id: str, user_input: str, thread_id: str = "",
                             tool_call_id=tool_call.get("id", ""), args=tool_call.get("args"))
                         report(tool_call, step_index, "running")
                         # Time limit, truncation, errors as text, one audit event (DFX-75).
-                        result = runner.run(spec, tool_fn, tool_call["args"], tool_config,
+                        # web_fetch opens only links the user sent or a web_search returned:
+                        # the raw conversation (not attachment text) plus this run's results (DFX-76).
+                        call_config = web_fetch.config_with_urls(
+                            tool_config, [*raw_conversation, *(m for m in messages if isinstance(m, ToolMessage))])
+                        result = runner.run(spec, tool_fn, tool_call["args"], call_config,
                                             on_late=runner.late_recorder(
                                                 spec, source="skill", decision="auto", policy="auto",
                                                 thread_id=thread_id, tool_call_id=tool_call.get("id", ""),
@@ -860,7 +865,8 @@ def execute_skill(skill_id: str, user_input: str, thread_id: str = "",
                                           args=tool_call.get("args"))
                         result_text = result.content
                         report(tool_call, step_index, "done" if result.status == "ok" else "error")
-                    messages.append(ToolMessage(content=result_text, tool_call_id=tool_call["id"]))
+                    messages.append(ToolMessage(content=result_text, tool_call_id=tool_call["id"],
+                                                name=tool_call["name"]))
             final_message = messages[-1]
             if not isinstance(final_message, AIMessage):
                 # Out of steps while still calling tools (DFX-111): one last
