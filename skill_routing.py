@@ -56,6 +56,11 @@ class Choice(BaseModel):
     follow_up: bool = Field(description="True only if the latest message continues or refines what the previous skill produced.")
     small_talk: bool = Field(description="True for greetings, thanks, chit-chat or questions about the assistant itself.")
     skill_id: str = Field(description="The id of the one candidate skill that should handle the request, or 'none'.")
+    needs_choice: bool = Field(default=False, description=(
+        "Rare. True only if the latest message is vague about WHAT kind of deliverable to make and gives almost "
+        "nothing to go on, e.g. 'write a report for the meeting' or 'make a presentation for my team' with no "
+        "details. False whenever it names the kind of content (post, article, email, cover letter, analysis, "
+        "research, strategy advice, a PDF on a topic) or includes the details to work from."))
     wants_file: bool = Field(default=False, description=(
         "True if the latest message asks for a downloadable file (PDF, Word, Excel, slides, CSV…) "
         "to be created, e.g. 'make a pdf on…', 'export this as Excel', 'turn it into slides'."))
@@ -93,6 +98,12 @@ Reply with:
   skill produced (thanks or praise is not a follow-up)
 - small_talk: true for greetings, thanks, chit-chat or questions about the assistant itself
 - skill_id: one of {ids}, or none
+- needs_choice: rare; true only if the latest message is vague about WHAT kind of deliverable to make and
+  gives almost nothing to go on ("write a report for the meeting", "make a presentation for my team").
+  False when it names the content (a LinkedIn post, a blog article, an analysis of a file, research on a
+  topic, strategy advice, a PDF on a subject) or includes the details to work from.
+  needs_choice and wants_file are separate flags: they never change which skill fits. Pick skill_id exactly as
+  you would without them (the best-fitting skill id, or none); never put a flag name in skill_id
 - wants_file: true if the latest message asks for a downloadable file (PDF, Word, Excel, slides, CSV…)
 - reason: at most 12 words"""
 
@@ -195,6 +206,11 @@ def _route(messages, text, previous_skill_id) -> Route:
         fb.candidates = summary
         return fb
 
+    # The model sometimes writes a flag's name in skill_id ("needs_choice"):
+    # read it as that flag set and no skill chosen (DFX-78).
+    flag = (choice.skill_id or "").strip().lower()
+    if flag in ("needs_choice", "wants_file"):
+        choice = choice.model_copy(update={"skill_id": "none", flag: True})
     base = dict(intent=choice.intent, follow_up=choice.follow_up, candidates=summary)
     # Small talk first: "thanks" after a skill's answer can look like a
     # follow-up to the model, but chat should answer it.
@@ -203,11 +219,19 @@ def _route(messages, text, previous_skill_id) -> Route:
     if choice.follow_up and previous:
         if choice.wants_file and not skills_backend.can_create_files(previous):
             return Route(None, "none", None, reason=_FILE_REASON, **base)
+        if choice.needs_choice and chat_can_ask():
+            return Route(None, "none", None, reason=_CHOICE_REASON, **base)
         return Route(previous, "follow_up", None, reason="continues the previous skill's work", **base)
     chosen = next((c for c in candidates if c["skill_id"] == choice.skill_id), None)
     if chosen is None:
         why = choice.reason if choice.skill_id.lower() == "none" else f"model chose unknown skill {choice.skill_id!r}"
+        if choice.needs_choice and chat_can_ask():
+            why = _CHOICE_REASON
         return Route(None, "none", None, reason=why, **base)
+    if choice.needs_choice and chat_can_ask():
+        # Skills can't pause for a question card yet (DFX-147); chat can ask
+        # the user to choose instead of the skill guessing (DFX-78).
+        return Route(None, "none", None, reason=_CHOICE_REASON, **base)
     if choice.wants_file and not skills_backend.can_create_files(chosen["skill_id"]):
         # The skill would answer with text; chat can create the file or ask
         # for approval first (DFX-145).
@@ -216,6 +240,17 @@ def _route(messages, text, previous_skill_id) -> Route:
 
 
 _FILE_REASON = "file requested; the skill can't create files here, so chat answers"
+_CHOICE_REASON = "needs the user's choice; skills can't ask, so chat answers and can show a question card"
+
+
+def chat_can_ask() -> bool:
+    """Whether chat may show a question card now (DFX-78): the registry offers
+    ask_user_question in chat and the user hasn't switched it off."""
+    import tool_policy_backend
+    from core.tools import registry
+
+    offered = registry.active_specs(registry.ToolContext(source="chat"), tool_policy_backend.get_policies())
+    return any(s.name == "ask_user_question" for s in offered)
 
 
 # Without the routing model (fallback only): a plain check for "make/export

@@ -36,6 +36,7 @@ load_env_file()
 from langgraph_backend import (chatbot, delete_thread, ensure_search_indexed, ensure_threads_backfilled,
                                index_thread_for_search, maybe_generate_title, retrieve_all_threads, thread_title,
                                SKILL_STEP_KIND, tool_status_for_thread)
+from core.tools import ask_user
 from core.tools import audit as tool_audit
 from core import titles
 from documents_backend import (
@@ -133,12 +134,16 @@ def _sse(event_type: str, **data: Any) -> str:
 
 
 def _pending_approval(thread_id: str) -> Optional[dict]:
-    """The interrupt payload human_review_node is paused on, if any:
-    {tool_calls: [{tool_call_id, tool_name, tool_args, risk}], tool_name, tool_args}."""
+    """What the chat is paused on, if anything: a tool approval
+    {kind: "approval", tool_calls: [{tool_call_id, tool_name, tool_args, risk}], tool_name, tool_args}
+    or a question for the user (DFX-78) {kind: "question", tool_call_id, questions}."""
     state = chatbot.get_state({"configurable": {"thread_id": thread_id}})
     for task in state.tasks or []:
         if task.interrupts:
             payload = task.interrupts[0].value or {}
+            if payload.get("kind") == "question":
+                return {"kind": "question", "tool_call_id": payload.get("tool_call_id", ""),
+                        "questions": payload.get("questions") or []}
             calls = payload.get("tool_calls") or [{
                 "tool_call_id": "",
                 "tool_name": payload.get("tool_name"),
@@ -146,6 +151,7 @@ def _pending_approval(thread_id: str) -> Optional[dict]:
                 "risk": tool_policy_backend.risk_of(payload.get("tool_name") or ""),
             }]
             return {
+                "kind": "approval",
                 "tool_calls": calls,
                 "tool_name": calls[0]["tool_name"],
                 "tool_args": calls[0]["tool_args"],
@@ -316,6 +322,11 @@ def chat_stream(body: ChatMessageIn):
     # The chat list is a table now (DFX-13): new chats appear, active ones rise.
     # A chat id another user already has is refused (DFX-15).
     ensure_threads_backfilled()
+    # A chat paused on an approval or a question must be answered first: a new
+    # message would leave the paused tool call without a result, and every
+    # later model call in the chat would fail (DFX-78 review).
+    if body.thread_id and threads_backend.owns(body.thread_id) and _pending_approval(body.thread_id):
+        raise HTTPException(409, "This conversation is waiting for your answer on the card above.")
     hint = body.message.strip() or (files[0]["filename"] if files else "")
     # Until the model's title arrives (DFX-140), a tidy one from the first message.
     if not threads_backend.touch(body.thread_id, titles.fallback_title(hint)):
@@ -355,7 +366,8 @@ def _clean_decision(action: Optional[str], args: Optional[dict], always: bool) -
 @app.post("/api/chat/approve")
 def chat_approve(body: ApproveIn):
     _require_thread(body.thread_id)
-    if _pending_approval(body.thread_id) is None:
+    pending = _pending_approval(body.thread_id)
+    if pending is None or pending.get("kind") != "approval":
         raise HTTPException(409, "This conversation has no tool call waiting for approval.")
     if body.decisions is not None:
         decision = {"decisions": {
@@ -401,6 +413,36 @@ def threads_delete(thread_id: str):
     return {"ok": True}
 
 
+class AnswerItemIn(BaseModel):
+    selected: list[str] = []
+    other: Optional[str] = None
+
+
+class AnswerIn(BaseModel):
+    thread_id: str
+    answers: Optional[list[AnswerItemIn]] = None
+    skipped: bool = False
+
+
+@app.post("/api/chat/answer")
+def chat_answer(body: AnswerIn):
+    """Answer the question card the chat is paused on (DFX-78), then carry on
+    streaming like /api/chat/approve."""
+    _require_thread(body.thread_id)
+    pending = _pending_approval(body.thread_id)
+    if pending is None or pending.get("kind") != "question":
+        raise HTTPException(409, "This conversation has no question waiting for an answer.")
+    try:
+        result = ask_user.normalize_answers(
+            pending["questions"], [a.model_dump() for a in body.answers] if body.answers is not None else None,
+            skipped=body.skipped)
+    except ValueError as e:
+        raise HTTPException(400, str(e))
+    threads_backend.touch(body.thread_id)
+    return StreamingResponse(_stream_graph_events(Command(resume=result), body.thread_id),
+                             media_type="text/event-stream")
+
+
 @app.get("/api/threads/{thread_id}/messages")
 def threads_messages(thread_id: str):
     _require_thread(thread_id)
@@ -415,6 +457,12 @@ def threads_messages(thread_id: str):
             if files:
                 item["attachments"] = [{"file_id": f.get("file_id"), "filename": f["filename"]} for f in files]
             result.append(item)
+        elif isinstance(m, ToolMessage) and m.name == ask_user.TOOL_NAME and isinstance(m.artifact, dict):
+            # A question card that was answered (DFX-78): the question, then the answer.
+            questions, answer = m.artifact.get("questions") or [], m.artifact.get("result") or {}
+            if questions:
+                result.append({"role": "assistant", "content": ask_user.question_markdown(questions)})
+                result.append({"role": "user", "content": ask_user.answer_summary(questions, answer)})
         elif isinstance(m, AIMessage):
             content = m.content or ""
             if not content:

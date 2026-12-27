@@ -6,6 +6,7 @@ import { LandingPage } from "./components/LandingPage";
 import { ChatSearchDialog } from "./components/ChatSearchDialog";
 import { AssistantMessage } from "./components/AssistantMessage";
 import { ApprovalCard } from "./components/ApprovalCard";
+import { QuestionCard, answerSummary, questionMarkdown } from "./components/QuestionCard";
 import { AddFilesButton, AttachmentChips, AttachmentTray, splitLegacyFileTags, useFileDrop } from "./components/AttachmentChips";
 import { SpaceDialog } from "./components/SpaceDialog";
 import { KgViewerModal } from "./components/KgViewerModal";
@@ -14,7 +15,7 @@ import { ToolsDialog } from "./components/ToolsDialog";
 import SkillsWorkspace from "./components/skills/SkillsWorkspace";
 import { AgentPanel, EMPTY_ACTIVITY } from "./components/AgentPanel";
 import { LiveSkillSteps, SkillStepsSummary, upsertStep } from "./components/SkillSteps";
-import type { Attachment, ComposerFile, DocumentItem, Message, PendingApproval, ReasoningStep, ThreadActivity, ThreadSummary, ToolDecision } from "./types";
+import type { Attachment, ComposerFile, DocumentItem, Message, PendingApproval, PendingQuestion, QuestionAnswer, ReasoningStep, ThreadActivity, ThreadSummary, ToolDecision } from "./types";
 import * as Dialog from "@radix-ui/react-dialog";
 import { ArrowUp, Menu, PanelRight, Sparkles } from "lucide-react";
 
@@ -46,6 +47,9 @@ function AppInner() {
   const [status, setStatus] = useState<string | null>(null);
   const [selectedSkill, setSelectedSkill] = useState<string | null>(null);
   const [pendingApproval, setPendingApproval] = useState<PendingApproval | null>(null);
+  const [pendingQuestion, setPendingQuestion] = useState<PendingQuestion | null>(null); // DFX-78
+  // Paused on a card (approval or question): the composer waits for it.
+  const paused = Boolean(pendingApproval || pendingQuestion);
   // One composer state shared by the Home screen and the chat screen, so a
   // file attached on either is shown and sent with the next message.
   const [input, setInput] = useState("");
@@ -110,7 +114,7 @@ function AppInner() {
   const closeSidebarOnMobile = () => setSidebarOpen(false);
 
   const scrollRef = useRef<HTMLDivElement>(null);
-  const chatDrop = useFileDrop(addFiles, busy || Boolean(pendingApproval));
+  const chatDrop = useFileDrop(addFiles, busy || paused);
 
   // ---- initial load ----
   useEffect(() => {
@@ -123,7 +127,7 @@ function AppInner() {
 
   useEffect(() => {
     scrollRef.current?.scrollTo({ top: scrollRef.current.scrollHeight, behavior: "smooth" });
-  }, [messages, streamingText, status, pendingApproval]);
+  }, [messages, streamingText, status, pendingApproval, pendingQuestion]);
 
   const refreshThreads = () => api.getThreads().then(setThreads).catch(() => {});
   const refreshDocuments = () => api.getDocuments().then(setDocuments).catch(() => {});
@@ -188,7 +192,13 @@ function AppInner() {
           if (openThreadRef.current === threadId)
             setLiveSkills((names) => names.includes(evt.skill_name) ? names : [...names, evt.skill_name]);
         } else if (evt.type === "interrupt") {
-          setPendingApproval({ tool_calls: evt.tool_calls });
+          // Only in the chat that asked: the user may have switched chats meanwhile.
+          if (openThreadRef.current !== threadId) continue;
+          if (evt.kind === "question") {
+            setPendingQuestion({ kind: "question", tool_call_id: evt.tool_call_id, questions: evt.questions });
+          } else {
+            setPendingApproval({ tool_calls: evt.tool_calls });
+          }
           refreshActivity(threadId);
           setStatus(null);
           refreshThreads(); // a new chat is listed even while it waits for approval (DFX-139)
@@ -248,10 +258,40 @@ function AppInner() {
     await runStream(api.streamChat(threadId, message, files), threadId);
   }
 
+  /** After answering a card: if the chat is still paused (the request failed,
+   *  or another tab already answered), show the card again instead of leaving
+   *  the chat stuck (DFX-78 review). */
+  async function restorePendingCard(threadId: string) {
+    const pending = await api.getThreadApproval(threadId).catch(() => null);
+    if (openThreadRef.current !== threadId || !pending) return;
+    if (pending.kind === "question") {
+      if (pending.questions?.length) setPendingQuestion(pending);
+    } else if (pending.tool_calls?.length) {
+      setPendingApproval(pending);
+    }
+  }
+
   async function decideApproval(decisions: Record<string, ToolDecision>) {
     if (!activeThreadId) return;
+    const threadId = activeThreadId;
     setPendingApproval(null);
-    await runStream(api.streamApprove(activeThreadId, decisions), activeThreadId);
+    await runStream(api.streamApprove(threadId, decisions), threadId);
+    await restorePendingCard(threadId);
+  }
+
+  async function answerQuestion(answers: QuestionAnswer[] | null) {
+    if (!activeThreadId || !pendingQuestion) return;
+    const { questions } = pendingQuestion;
+    setPendingQuestion(null);
+    // The exchange stays in the chat, as a reopened chat shows it.
+    setMessages((m) => [
+      ...m,
+      { role: "assistant", content: questionMarkdown(questions) },
+      { role: "user", content: answerSummary(questions, answers) },
+    ]);
+    const threadId = activeThreadId;
+    await runStream(api.streamAnswer(threadId, answers ? { answers } : { skipped: true }), threadId);
+    await restorePendingCard(threadId);
   }
 
   async function switchThread(id: string) {
@@ -261,6 +301,7 @@ function AppInner() {
     setActiveThreadId(id);
     setSelectedSkill(null);
     setPendingApproval(null);
+    setPendingQuestion(null);
     setStreamingText("");
     setStatus(null);
     liveStepsRef.current = [];
@@ -271,8 +312,12 @@ function AppInner() {
     ]);
     if (openThreadRef.current !== id) return;
     setMessages(msgs);
-    // A chat left paused on a tool approval shows its card again.
-    setPendingApproval(approval && approval.tool_calls?.length ? approval : null);
+    // A chat left paused on a tool approval or a question shows its card again.
+    if (approval && approval.kind === "question") {
+      setPendingQuestion(approval.questions?.length ? approval : null);
+    } else {
+      setPendingApproval(approval && approval.tool_calls?.length ? approval : null);
+    }
     refreshActivity(id);
   }
 
@@ -283,6 +328,7 @@ function AppInner() {
     setSelectedSkill(null);
     setMessages([]);
     setPendingApproval(null);
+    setPendingQuestion(null);
     setStreamingText("");
     setStatus(null);
     liveStepsRef.current = [];
@@ -547,7 +593,7 @@ function AppInner() {
   }
 
   // Show landing page when no active chat
-  const isLanding = messages.length === 0 && !streamingText && !pendingApproval && !activeThreadId;
+  const isLanding = messages.length === 0 && !streamingText && !paused && !activeThreadId;
 
   if (isLanding) {
     return (
@@ -613,7 +659,7 @@ function AppInner() {
     );
   }
 
-  const hasChat = messages.length > 0 || Boolean(streamingText) || Boolean(pendingApproval);
+  const hasChat = messages.length > 0 || Boolean(streamingText) || paused;
   const shownActivity: typeof activity = {
     ...activity,
     skills: [...activity.skills, ...liveSkills
@@ -681,7 +727,7 @@ function AppInner() {
                 <span>Using skill: <strong>{selectedSkill}</strong></span>
               </div>
             )}
-            {messages.length === 0 && !streamingText && !pendingApproval ? (
+            {messages.length === 0 && !streamingText && !paused ? (
               <div className="chat-welcome">
                 <span className="chat-eyebrow">A little clarity starts here</span>
                 <h1>What can I help you with?</h1>
@@ -716,7 +762,7 @@ function AppInner() {
                     </div>
                   ),
                 )}
-                {status && !pendingApproval && (
+                {status && !paused && (
                   <div className="status-line" role="status">
                     {status === "Thinking..." ? "🤔" : status.startsWith("Running skill") ? <><Sparkles size={13} /> {status}</> : "🔎 " + status}
                   </div>
@@ -729,6 +775,9 @@ function AppInner() {
                   </div>
                 )}
                 {pendingApproval && <ApprovalCard approval={pendingApproval} onDecide={decideApproval} />}
+                {pendingQuestion && (
+                  <QuestionCard key={pendingQuestion.tool_call_id} pending={pendingQuestion} onAnswer={answerQuestion} />
+                )}
               </>
             )}
           </div>
@@ -753,19 +802,19 @@ function AppInner() {
                 onKeyDown={(e) => {
                   if (e.key === "Enter" && !e.shiftKey && !e.nativeEvent.isComposing) {
                     e.preventDefault();
-                    if (!pendingApproval) sendMessage(input);
+                    if (!paused) sendMessage(input);
                   }
                 }}
                 placeholder="Ask anything…"
-                disabled={busy || Boolean(pendingApproval)}
+                disabled={busy || paused}
               />
               <div className="composer-actions">
-                <AddFilesButton onFiles={addFiles} disabled={busy || Boolean(pendingApproval)} />
+                <AddFilesButton onFiles={addFiles} disabled={busy || paused} />
                 <button
                   type="submit"
                   aria-label="Send message"
                   className="icon-button send-button"
-                  disabled={!canSend(input) || Boolean(pendingApproval)}
+                  disabled={!canSend(input) || paused}
                 >
                   <ArrowUp size={19} />
                 </button>

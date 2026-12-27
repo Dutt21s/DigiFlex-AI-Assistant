@@ -72,6 +72,14 @@ class LiveSkillRoutingTest(unittest.TestCase):
         self.assertLess(latencies[len(latencies) // 2], 1500)
         self.assertLess(p95, 2500)
 
+    def test_requests_needing_the_users_choice_go_to_chat(self):
+        """DFX-78: chat can ask with a question card; skills can't yet."""
+        from langchain_core.messages import HumanMessage
+        from skill_routing_cases import CHOICE_CASES
+        routes = {m: self.router.route([HumanMessage(content=m)], thread_id="live-choice") for m in CHOICE_CASES}
+        print("\nneeds choice:", {m: (r.skill_id, r.reason) for m, r in routes.items()})
+        self.assertEqual({m: r.skill_id for m, r in routes.items()}, {m: None for m in CHOICE_CASES})
+
     def test_file_requests(self):
         """DFX-145: with "Ask first", file requests go to chat (approval card);
         with "Always allow", to the skill, which can now create the file."""

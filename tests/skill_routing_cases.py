@@ -68,3 +68,11 @@ FILE_CASES: list[tuple[str, str]] = [
     ("Create a PDF report on whether we should expand into the European market", "business-strategy"),
     ("Research the EV charging market and give me the findings as a PDF", "web-research"),
 ]
+
+
+# Substantial work missing a decision only the user can make (DFX-78): chat
+# answers (None), so it can show a question card; skills can't ask yet (DFX-147).
+CHOICE_CASES: list[str] = [
+    "Write a report for the meeting",
+    "Make a presentation for my team",
+]

@@ -560,6 +560,43 @@ input[type="text"], input:not([type]), textarea, select, .composer-input input {
 .approval-call-head { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; margin-bottom: 8px; }
 .approval-call-head .segmented { margin-left: auto; }
 
+/* Question card (DFX-78): the assistant asks the user to choose. */
+.question-card {
+  border: 1px solid var(--border);
+  background: var(--panel-2);
+  border-radius: var(--radius);
+  padding: 14px 16px;
+  max-width: 560px;
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+}
+.question-card-head { font-size: 13px; color: var(--muted); }
+.question-block { border: 0; margin: 0; padding: 0; min-width: 0; }
+.question-block legend { display: flex; flex-direction: column; gap: 2px; padding: 0; margin-bottom: 8px; }
+.question-header {
+  font-size: 11px; font-weight: 600; text-transform: uppercase; letter-spacing: 0.04em; color: var(--accent);
+}
+.question-text { font-size: 14px; }
+.question-hint { font-size: 12px; color: var(--muted); }
+.question-options { display: flex; flex-direction: column; gap: 6px; }
+.question-option {
+  display: flex; align-items: flex-start; gap: 10px; padding: 8px 10px;
+  border: 1px solid var(--border); border-radius: 8px; cursor: pointer;
+}
+.question-option:hover { border-color: var(--accent); }
+.question-option.checked { border-color: var(--accent); background: var(--accent-dim); }
+.question-option input { margin-top: 3px; accent-color: var(--accent); }
+.question-option-text { display: flex; flex-direction: column; gap: 2px; }
+.question-option-label { font-size: 14px; }
+.question-option-desc { font-size: 12px; color: var(--muted); }
+.question-other { display: flex; align-items: center; gap: 8px; margin-top: 8px; font-size: 13px; color: var(--muted); }
+.question-other input {
+  flex: 1; min-width: 0; padding: 6px 8px; border-radius: 6px; border: 1px solid var(--border);
+  background: transparent; color: inherit; font: inherit;
+}
+.question-option input:focus-visible, .question-other input:focus-visible { outline: 2px solid var(--accent); outline-offset: 1px; }
+
 /* Risk badge + segmented control (approval card, Tools & permissions) */
 .risk-badge {
   font-size: 11px;

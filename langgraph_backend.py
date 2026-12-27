@@ -19,7 +19,7 @@ import context_backend
 import threads_backend
 import db
 import attachments
-from core.tools import registry, runner, web_fetch
+from core.tools import ask_user, registry, runner, web_fetch
 from core.settings import get_settings
 from core import titles
 from core.tools.registry import ToolContext
@@ -113,6 +113,17 @@ def build_system_prompt(enabled_tools=None, attached_files=None, mentioned_files
         "Do not add a separate 'Sources' section — the inline copied tags "
         "are the only citations needed.\n\n"
         + attachments.system_prompt_section(attached_files or [], mentioned_files) +
+        # DFX-78: a "meeting recap" deck was once built from an unrelated
+        # uploaded file found by a loose search, instead of asking for the notes.
+        "SOURCE MATERIAL — Never build a report, deck, summary or document "
+        "about a specific thing the user hasn't given you (a particular "
+        "meeting, call, event, file or dataset). Use it only if it is in the "
+        "conversation, in an attached file, or in a search result that is "
+        "clearly about that same thing. If you don't have it, don't create "
+        "anything yet: ask the user, in plain words, to paste or attach it. "
+        "Never stand in loosely related search results for the material "
+        "they meant, and if a search returns something that doesn't match, "
+        "say so instead of using it.\n\n"
         "Beyond citations: reason first about whether a tool is actually "
         "needed — use one only when it would meaningfully improve "
         "accuracy, otherwise answer directly."
@@ -266,6 +277,9 @@ def route_after_chat(state: ChatState):
     # pass straight through to `tools` without a pause (DFX-9 / DFX-45).
     last_message = state["messages"][-1]
     if getattr(last_message, "tool_calls", None):
+        # A question for the user pauses on its own card (DFX-78).
+        if any(tc["name"] == ask_user.TOOL_NAME for tc in last_message.tool_calls):
+            return "ask_user"
         return "human_review"
     return END
 
@@ -284,6 +298,94 @@ NOT_OFFERED_TEXT = (
     "The {tool} tool is not available in this conversation right now, so it "
     "was not run. Answer with the tools you were given, or without tools."
 )
+
+
+ASK_FIRST_TEXT = (
+    "Not run: you asked the user a question in the same step. Wait for the answer, then call "
+    "{tool} again if it's still needed."
+)
+ONE_QUESTION_CARD_TEXT = "Not shown: ask all your questions in one ask_user_question call (up to 4 questions)."
+NOT_RUN_WITH_QUESTION_TEXT = (
+    "Not run in this step (it came with an ask_user_question call that couldn't be shown). Call {tool} again "
+    "if it's still needed."
+)
+
+
+def ask_user_node(state: ChatState, config) -> Command[Literal["chat_node"]]:
+    """Shows the model's questions as a card and pauses (DFX-78). The answers,
+    or a skip, come back as the tool's result and the model carries on.
+
+    interrupt() re-runs this node from the top on resume, so nothing with
+    side effects happens before it. Other tool calls in the same message
+    don't run (the model is told to wait for the answer); only the first
+    question call is shown."""
+    last_message = state["messages"][-1]
+    thread_id = config.get("configurable", {}).get("thread_id", "")
+    calls = last_message.tool_calls
+    ask_calls = [tc for tc in calls if tc["name"] == ask_user.TOOL_NAME]
+    first = ask_calls[0]
+    spec = registry.get(ask_user.TOOL_NAME) or registry.fallback_spec(ask_user.TOOL_NAME)
+
+    def note(tc, text, reason):
+        return _skip_message(tc, text, reason)
+
+    policies = tool_policy_backend.get_policies()
+    other_calls = [tc for tc in calls if tc["name"] != ask_user.TOOL_NAME]
+
+    def others_note(shown: bool) -> list:
+        """Notes for the other calls in this step: none of them runs now. A
+        tool the user switched off says so; the rest are told to wait for
+        the answer (card shown) or to call again (card not shown)."""
+        out = []
+        for tc in other_calls:
+            policy = policies.get(tc["name"], tool_policy_backend.default_policy(tc["name"]))
+            if policy == "never":
+                out.append(note(tc, BLOCKED_TEXT, "blocked"))
+            else:
+                out.append(note(tc, ASK_FIRST_TEXT if shown else NOT_RUN_WITH_QUESTION_TEXT, "ask_first"))
+        return out + [note(tc, ONE_QUESTION_CARD_TEXT, "one_card") for tc in ask_calls[1:]]
+
+    def audit_others():
+        # After interrupt() (or on a branch that doesn't pause): one decision
+        # row and one audit event per call that didn't run.
+        for tc in other_calls:
+            policy = policies.get(tc["name"], tool_policy_backend.default_policy(tc["name"]))
+            tool_policy_backend.record_decision(tc["name"], "blocked", policy, thread_id=thread_id,
+                                                tool_call_id=tc["id"], args=tc["args"])
+            other_spec = registry.get(tc["name"]) or registry.fallback_spec(tc["name"])
+            runner.record_run(other_spec, None, source="chat", decision="blocked", policy=policy,
+                              thread_id=thread_id, tool_call_id=tc["id"], args=tc["args"])
+
+    if ask_user.TOOL_NAME not in _offered_names(state, config):
+        runner.record_run(spec, None, source="chat", decision="blocked", policy="", thread_id=thread_id,
+                          tool_call_id=first["id"], args=first["args"])
+        audit_others()
+        return Command(goto="chat_node",
+                       update={"messages": [note(first, NOT_OFFERED_TEXT, "not_offered"), *others_note(False)]})
+    try:
+        questions = ask_user.parse_questions(first["args"])
+    except ValueError as e:
+        msg = ToolMessage(content=f"Error running {ask_user.TOOL_NAME}: invalid questions ({e}). Fix them and "
+                                  "ask again, or decide yourself.",
+                          tool_call_id=first["id"], name=ask_user.TOOL_NAME, status="error")
+        runner.record_run(spec, runner.ToolResult(content=msg.content, status="error", error=str(e)),
+                          source="chat", decision="auto", policy="auto", thread_id=thread_id,
+                          tool_call_id=first["id"], args=first["args"])
+        audit_others()
+        return Command(goto="chat_node", update={"messages": [msg, *others_note(False)]})
+
+    resume_value = interrupt({"kind": "question", "tool_call_id": first["id"], "questions": questions})
+
+    result = resume_value if isinstance(resume_value, dict) and (
+        resume_value.get("skipped") or isinstance(resume_value.get("answers"), list)) else {"skipped": True}
+    text = ask_user.answer_text(questions, result)
+    answer = ToolMessage(content=text, tool_call_id=first["id"], name=ask_user.TOOL_NAME,
+                         artifact={"questions": questions, "result": result})
+    runner.record_run(spec, runner.ToolResult(content=text, status="ok", output_chars=len(text)), source="chat",
+                      decision="skipped" if result.get("skipped") else "auto", policy="auto",
+                      thread_id=thread_id, tool_call_id=first["id"], args=first["args"])
+    audit_others()
+    return Command(goto="chat_node", update={"messages": [answer, *others_note(True)]})
 
 
 def _chat_context(state, config) -> ToolContext:
@@ -492,6 +594,7 @@ graph.add_node("skill_router", skill_router_node)
 graph.add_node("skill_execution", skill_execution_node)
 graph.add_node("chat_node", chat_node)
 graph.add_node("human_review", human_review_node)
+graph.add_node("ask_user", ask_user_node)
 graph.add_node("tools", tools_node)
 
 # Every turn enters through the Skill Router first. A confident match
