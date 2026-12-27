@@ -63,6 +63,14 @@ class FetchRefused(ValueError):
     """A link web_fetch won't open; the message is shown to the model."""
 
 
+class SiteBlocked(FetchRefused):
+    """The site refused automated reading (401/403/429). Remembered for a
+    short time so the model doesn't ask the same site again and again."""
+
+
+BLOCKED_TTL_S = 5 * 60
+
+
 # ---------- which links are allowed ----------
 
 _URL_IN_TEXT = re.compile(r"""(?i)\b(?:https?://|www\.)[^\s<>"'`\]\[{}|\\^]+""")
@@ -548,6 +556,14 @@ class _Page:
 
 def _read(url: str, settings) -> _Page:
     resp = _fetch(url, settings)
+    if resp.status in (401, 403, 429):
+        host = urlsplit(resp.url).hostname or "The site"
+        why = "is limiting requests right now" if resp.status == 429 else "doesn't allow automated reading"
+        raise SiteBlocked(
+            f"{host} {why} (HTTP {resp.status}), so web_fetch couldn't read this page. web_fetch identifies "
+            "itself honestly and never gets around a site's block. Tell the user the page itself couldn't be "
+            "read and that they can paste the article text or upload the page as a PDF. If you answer from "
+            "search results instead, say clearly that it's based on headlines or snippets, not the article.")
     if resp.status >= 400:
         raise FetchRefused(f"The site answered with HTTP {resp.status}, so the page couldn't be read.")
     mime, charset = _content_type(resp)
@@ -587,12 +603,12 @@ def _cache_get(key):
         return None
 
 
-def _cache_put(key, page: _Page) -> None:
+def _cache_put(key, page, ttl: float = CACHE_TTL_S) -> None:
     with _cache_lock:
         if len(_cache) >= CACHE_MAX_ENTRIES:
             for k in sorted(_cache, key=lambda k: _cache[k][0])[: len(_cache) - CACHE_MAX_ENTRIES + 1]:
                 _cache.pop(k, None)
-        _cache[key] = (_now() + CACHE_TTL_S, page)
+        _cache[key] = (_now() + ttl, page)
 
 
 def clear_cache() -> None:
@@ -652,7 +668,13 @@ def web_fetch(url: str, config: RunnableConfig, max_chars: int = DEFAULT_MAX_CHA
     key = (request_context.current().user_id, _match_key(link), settings.web_fetch_allowed_domains,
            settings.web_fetch_blocked_domains)
     page = _cache_get(key)
+    if isinstance(page, SiteBlocked):
+        raise page  # refused moments ago: don't ask the site again
     if page is None:
-        page = _read(link, settings)
+        try:
+            page = _read(link, settings)
+        except SiteBlocked as blocked:
+            _cache_put(key, blocked, ttl=BLOCKED_TTL_S)
+            raise
         _cache_put(key, page)
     return _format(page, link, max_chars)

@@ -557,6 +557,52 @@ class CanonicalLinkTest(unittest.TestCase):
                 self.assertNotIn("redirected from", out)
 
 
+class SiteBlockedTest(unittest.TestCase):
+    """A site that refuses automated reading (401/403/429) gets a clear,
+    honest message, and isn't asked again for a few minutes."""
+
+    def test_403_is_explained_and_remembered_briefly(self):
+        calls = []
+
+        def forbidden():
+            calls.append(1)
+            return FakeResponse(403, {"Content-Type": "text/html"}, b"<html>Access denied</html>")
+
+        clock = [1000.0]
+        with FakeNet(dns={"news.example": [PUBLIC]}, pages={("news.example", "/story"): forbidden}), \
+                mock.patch.object(wf, "_now", lambda: clock[0]):
+            for attempt in range(2):
+                with self.assertRaises(wf.SiteBlocked) as cm:
+                    fetch("https://news.example/story", max_chars=15000 if attempt else 20000)
+            message = str(cm.exception)
+            self.assertIn("doesn't allow automated reading (HTTP 403)", message)
+            self.assertIn("paste the article text or upload the page as a PDF", message)
+            self.assertIn("never gets around a site's block", message)
+            self.assertEqual(len(calls), 1)                      # the second call didn't reach the site
+            clock[0] += wf.BLOCKED_TTL_S + 1
+            with self.assertRaises(wf.SiteBlocked):
+                fetch("https://news.example/story")
+            self.assertEqual(len(calls), 2)                      # asked again after 5 minutes
+
+    def test_429_says_rate_limited_and_404_is_not_cached(self):
+        with FakeNet(dns={"busy.example": [PUBLIC]},
+                     pages={("busy.example", "/"): FakeResponse(429, {}, b"")}):
+            with self.assertRaises(wf.SiteBlocked) as cm:
+                fetch("https://busy.example/")
+        self.assertIn("is limiting requests right now (HTTP 429)", str(cm.exception))
+        with FakeNet(dns={"gone.example": [PUBLIC]}) as net:
+            for _ in range(2):
+                with self.assertRaises(wf.FetchRefused) as cm:
+                    fetch("https://gone.example/missing")
+                self.assertNotIsInstance(cm.exception, wf.SiteBlocked)
+        self.assertEqual(len(net.requests), 2)
+
+    def test_the_user_agent_is_honest(self):
+        self.assertTrue(wf.USER_AGENT.startswith("DigiFlex-AI-WebFetch/"))
+        self.assertNotIn("Chrome", wf.USER_AGENT)
+        self.assertNotIn("Safari", wf.USER_AGENT)
+
+
 class CacheTest(unittest.TestCase):
     def test_fifteen_minutes_per_user(self):
         calls = []
