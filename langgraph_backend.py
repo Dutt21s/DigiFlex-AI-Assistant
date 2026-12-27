@@ -113,6 +113,17 @@ def build_system_prompt(enabled_tools=None, attached_files=None, mentioned_files
         "Do not add a separate 'Sources' section — the inline copied tags "
         "are the only citations needed.\n\n"
         + attachments.system_prompt_section(attached_files or [], mentioned_files) +
+        # DFX-78: a "meeting recap" deck was once built from an unrelated
+        # uploaded file found by a loose search, instead of asking for the notes.
+        "SOURCE MATERIAL — Never build a report, deck, summary or document "
+        "about a specific thing the user hasn't given you (a particular "
+        "meeting, call, event, file or dataset). Use it only if it is in the "
+        "conversation, in an attached file, or in a search result that is "
+        "clearly about that same thing. If you don't have it, don't create "
+        "anything yet: ask the user, in plain words, to paste or attach it. "
+        "Never stand in loosely related search results for the material "
+        "they meant, and if a search returns something that doesn't match, "
+        "say so instead of using it.\n\n"
         "Beyond citations: reason first about whether a tool is actually "
         "needed — use one only when it would meaningfully improve "
         "accuracy, otherwise answer directly."

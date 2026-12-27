@@ -168,7 +168,9 @@ register(ToolSpec(
             "or slides? for which audience?). Don't ask for facts or details you lack: for short writing (posts, "
             "emails, messages) write it with clear placeholders like [product name] and say what to fill in. If "
             "the request is clear, or you can make a sensible choice, don't ask: do the work and state your "
-            "assumption. Call it on its own, not together with other tools."),
+            "assumption. If source material the work depends on is missing (e.g. the meeting's notes), "
+            "don't offer it as a choice: ask for it in plain words. Call it on its own, not together with "
+            "other tools."),
     surfaces=frozenset({"chat"}),   # skills can't pause for an answer
     timeout_s=5,
     max_output_tokens=2_000,

@@ -100,6 +100,19 @@ class SpecTest(unittest.TestCase):
             spec.load().invoke({"questions": [FORMAT]})
 
 
+class SourceMaterialPromptTest(unittest.TestCase):
+    """DFX-78 manual test: a recap deck was built from an unrelated uploaded
+    file. The chat prompt now tells the model to ask for missing material
+    (behaviour checked against the real model in test_ask_user_live)."""
+
+    def test_the_chat_prompt_asks_for_missing_material(self):
+        prompt = lb.build_system_prompt([]).content
+        self.assertIn("SOURCE MATERIAL", prompt)
+        self.assertIn("ask the user, in plain words, to paste or attach it", prompt)
+        self.assertIn("Never stand in loosely related search results", prompt)
+        self.assertIn("ask for it in plain words", registry.get("ask_user_question").prompt)
+
+
 class AskUserGraphTest(unittest.TestCase):
     """Through the real chat graph with the scripted fake model."""
 
