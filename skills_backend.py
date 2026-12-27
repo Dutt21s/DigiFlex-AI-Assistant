@@ -921,24 +921,36 @@ _PLATFORM_SKILLS = [
     {
         "id": "web-research",
         "name": "Web Research",
-        "description": "Research a topic across the web and produce a structured findings report.",
+        # Revision 2 (DFX-76): reads links with web_fetch. Existing installs are
+        # moved up by upgrade_platform_skills() unless the skill was edited.
+        "revision": 2,
+        "description": ("Research a topic across the web, or read and summarise a web page or PDF the "
+                        "user links, and produce a cited answer or findings report."),
         "category": "Research",
-        "tools": ["web_search"],
+        "tools": ["web_search", "web_fetch"],
         "example_prompts": [
             "Research the latest developments in agentic AI and prepare a market overview.",
             "What's the competitive landscape for electric vehicle charging networks?",
             "Find recent news about a given company or industry trend.",
+            "Summarise this article: https://example.com/news/story",
         ],
         "input_requirements": "A topic, question, or research goal.",
         "output_format": "A structured report with headed sections (e.g. Overview, Key Findings, Sources) and inline citations.",
         "body": (
             "# Web Research\n\n"
-            "You are a research analyst. Use the `web_search` tool, issuing multiple targeted "
-            "queries if the topic has several angles (e.g. market size, competitors, recent news).\n\n"
-            "- Structure your answer as a short report: a one-paragraph overview, then headed "
+            "You are a research analyst.\n\n"
+            "- If the user shares a link, read it with the `web_fetch` tool first and base your answer "
+            "on the page's own text, not on search snippets. If `web_fetch` can't open it, say so, then "
+            "fall back to `web_search`.\n"
+            "- Otherwise use `web_search`, issuing multiple targeted queries if the topic has several "
+            "angles (e.g. market size, competitors, recent news). Read the most relevant results in "
+            "full with `web_fetch` before relying on their details.\n"
+            "- For a single page the user asked about, give a focused summary of that page. For "
+            "research, structure your answer as a short report: a one-paragraph overview, then headed "
             "sections for the main findings, then any caveats about source recency or conflicting "
             "information.\n"
-            "- Copy each `web_search` citation tag exactly, immediately after the sentence that uses it.\n"
+            "- Copy each citation tag (from `web_search` or `web_fetch`) exactly, immediately after the "
+            "sentence that uses it.\n"
             "- Prefer recent sources for anything time-sensitive, and say when information might be outdated."
         ),
     },
@@ -1043,6 +1055,190 @@ _PLATFORM_SKILLS = [
 ]
 
 
+# Earlier revisions of built-in skills, exactly as they were seeded: every
+# field a user can change. upgrade_platform_skills() moves a skill to its
+# current revision only when its published version still equals one of these
+# in every field, so nothing the user changed is ever overwritten (DFX-76).
+_PLATFORM_SKILL_HISTORY = {
+    "web-research": [
+        {
+            "revision": 1,
+            "tools": ["web_search"],
+            "description": "Research a topic across the web and produce a structured findings report.",
+            "category": "Research",
+            "example_prompts": [
+                "Research the latest developments in agentic AI and prepare a market overview.",
+                "What's the competitive landscape for electric vehicle charging networks?",
+                "Find recent news about a given company or industry trend.",
+            ],
+            "input_requirements": "A topic, question, or research goal.",
+            "output_format": ("A structured report with headed sections (e.g. Overview, Key Findings, Sources) "
+                              "and inline citations."),
+            "body": (
+            "# Web Research\n\n"
+            "You are a research analyst. Use the `web_search` tool, issuing multiple targeted "
+            "queries if the topic has several angles (e.g. market size, competitors, recent news).\n\n"
+            "- Structure your answer as a short report: a one-paragraph overview, then headed "
+            "sections for the main findings, then any caveats about source recency or conflicting "
+            "information.\n"
+            "- Copy each `web_search` citation tag exactly, immediately after the sentence that uses it.\n"
+            "- Prefer recent sources for anything time-sensitive, and say when information might be outdated."
+            ),
+        },
+    ],
+}
+
+# The fields a revision is compared on (besides the instructions).
+_REVISION_FIELDS = ("tools", "description", "category", "example_prompts", "input_requirements", "output_format")
+
+
+def _revision_of(meta: dict, body: str) -> dict:
+    """The comparable parts of a skill version: its user-editable fields."""
+    out = {f: meta.get(f) for f in _REVISION_FIELDS}
+    out["tools"] = list(out["tools"] or [])
+    out["example_prompts"] = list(out["example_prompts"] or [])
+    out["body"] = (body or "").strip()
+    return out
+
+
+def _same_revision(a: dict, b: dict) -> bool:
+    return all(a.get(f) == b.get(f) for f in (*_REVISION_FIELDS, "body"))
+
+
+def _spec_revision(spec: dict) -> dict:
+    return _revision_of(spec, spec["body"])
+
+
+def _history_revision(entry: dict) -> dict:
+    return _revision_of(entry, entry["body"])
+
+
+def _write_atomically(path: str, text: str) -> str:
+    """Write `text` next to `path` and return the temporary file's path; the
+    caller moves it into place with os.replace once the database agrees."""
+    os.makedirs(os.path.dirname(path) or ".", exist_ok=True)
+    tmp = f"{path}.upgrade-{uuid.uuid4().hex}.tmp"
+    with open(tmp, "w", encoding="utf-8") as f:
+        f.write(text)
+    return tmp
+
+
+def _upgrade_platform_skill(spec: dict, history: list, log) -> bool:
+    """One built-in skill; True when it was upgraded. See upgrade_platform_skills."""
+    slug = spec["id"]
+    current = _spec_revision(spec)
+    earlier = [_history_revision(h) for h in history]
+    conn = _get_conn()
+    try:
+        row = conn.execute("SELECT file_path, current_version, status FROM skills WHERE id = ? AND source = 'platform'",
+                           (slug,)).fetchone()
+        if row is None or not row[1]:
+            return False
+        file_path, current_version, status = row
+        versions = conn.execute("SELECT version_number, content FROM skill_versions WHERE skill_id = ? "
+                                "ORDER BY version_number", (slug,)).fetchall()
+        next_version = (max(v for v, _ in versions) if versions else 0) + 1
+    finally:
+        conn.close()
+    published_raw = next((c for v, c in versions if v == current_version), None)
+    if published_raw is None:
+        return False
+    meta, body = split_frontmatter(published_raw)
+    published = _revision_of(meta, body)
+    try:
+        with open(file_path, "r", encoding="utf-8") as f:
+            draft_meta, draft_body = split_frontmatter(f.read())
+        draft = _revision_of(draft_meta, draft_body)
+    except OSError:
+        draft = None  # file missing: rewritten below when it is safe
+
+    if _same_revision(published, current):
+        # Already current. Repair a run that stopped after the database step:
+        # the file (and tool permissions) still show an earlier revision.
+        if draft is None or any(_same_revision(draft, e) for e in earlier):
+            tmp = _write_atomically(file_path, published_raw)
+            os.replace(tmp, file_path)
+            _sync_permissions_and_sources(slug, current["tools"], list(meta.get("knowledge_sources") or []))
+            log.info("Built-in skill %s: repaired its file and tools after an interrupted upgrade.", slug)
+        return False
+    if status != "published":
+        log.info("Built-in skill %s is %s, so it was not upgraded.", slug, status)
+        return False
+    if any(_same_revision(_revision_of(*split_frontmatter(c)), current) for v, c in versions):
+        # This revision was applied before and the user went back to another
+        # version: respect that choice.
+        log.info("Built-in skill %s was rolled back from revision %s; left as is.", slug, spec.get("revision", 1))
+        return False
+    if not any(_same_revision(published, e) for e in earlier):
+        log.info("Built-in skill %s was customised, so it was not upgraded to revision %s.",
+                 slug, spec.get("revision", 1))
+        return False
+    if draft is not None and not _same_revision(draft, published):
+        log.warning("Built-in skill %s has unpublished changes, so it was not upgraded.", slug)
+        return False
+
+    now = datetime.now(timezone.utc).isoformat()
+    new_meta = {**meta, **{f: current[f] for f in _REVISION_FIELDS}, "status": "published",
+                "version": next_version}
+    raw_md = compose_skill_md(new_meta, spec["body"])
+    tmp = _write_atomically(file_path, raw_md)  # the file is ready before the database changes
+    try:
+        conn = _get_conn()
+        try:
+            cur = conn.execute(
+                "UPDATE skills SET description=?, category=?, current_version=?, updated_at=? "
+                "WHERE id=? AND current_version=?",
+                (spec["description"], spec["category"], next_version, now, slug, current_version))
+            if cur.rowcount != 1:  # changed meanwhile: leave it
+                conn.rollback()
+                return False
+            conn.execute("INSERT INTO skill_versions (skill_id, version_number, content, published_at) "
+                         "VALUES (?,?,?,?)", (slug, next_version, raw_md, now))
+            conn.commit()
+        finally:
+            conn.close()
+        os.replace(tmp, file_path)
+        tmp = None
+    finally:
+        if tmp and os.path.exists(tmp):
+            os.remove(tmp)
+    _sync_permissions_and_sources(slug, current["tools"], list(meta.get("knowledge_sources") or []))
+    log.info("Built-in skill %s upgraded to revision %s (version %s).", slug, spec.get("revision", 1), next_version)
+    return True
+
+
+def upgrade_platform_skills() -> list[str]:
+    """Move built-in skills to their current revision (DFX-76). Runs at
+    start-up on real data, so it is careful:
+
+    * only a skill whose published version still equals an earlier built-in
+      revision in every user-editable field is upgraded; a customised,
+      disabled or rolled-back skill is left as is;
+    * a pending draft (SKILL.md differs from the published version) is never
+      overwritten;
+    * it only ADDS a published version (numbered after the highest stored
+      one): earlier versions stay in skill_versions, so it can be undone;
+    * the file is written before the database changes and moved into place
+      after; a run interrupted in between is repaired at the next start;
+    * an error is logged and never stops start-up; running it again changes
+      nothing.
+
+    Returns the ids of the skills it upgraded. The caller rebuilds the
+    search index."""
+    log = logging.getLogger(__name__)
+    upgraded = []
+    for spec in _PLATFORM_SKILLS:
+        history = _PLATFORM_SKILL_HISTORY.get(spec["id"])
+        if not history:
+            continue
+        try:
+            if _upgrade_platform_skill(spec, history, log):
+                upgraded.append(spec["id"])
+        except Exception:
+            log.exception("Could not upgrade built-in skill %s; it keeps its current version.", spec["id"])
+    return upgraded
+
+
 def ensure_platform_skills_seeded():
     conn = _get_conn()
     existing_ids = {r[0] for r in conn.execute("SELECT id FROM skills WHERE source = 'platform'").fetchall()}
@@ -1094,4 +1290,5 @@ def ensure_platform_skills_seeded():
 
 
 ensure_platform_skills_seeded()
+upgrade_platform_skills()
 rebuild_skills_index()

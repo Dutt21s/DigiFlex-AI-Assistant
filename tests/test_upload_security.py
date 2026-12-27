@@ -2090,12 +2090,14 @@ class SkillContextAndFilesTest(unittest.TestCase):
         import tool_policy_backend
         tool_policy_backend.set_policy("web_search", "ask")
         skills.execute_skill("web-research", "research EV charging", "t")
-        self.assertEqual(self.bound, [])
+        # web_search is held back; web_fetch (DFX-76, read: auto) is still bound.
+        self.assertEqual(self.bound, [["web_fetch"]])
         self.assertIn("web_search", self.sent[0][0].content)
         tool_policy_backend.set_policy("web_search", "auto")
         self.sent.clear()
+        self.bound.clear()
         skills.execute_skill("web-research", "research EV charging", "t")
-        self.assertEqual(self.bound, [["web_search"]])
+        self.assertEqual([sorted(b) for b in self.bound], [["web_fetch", "web_search"]])
 
 
 class MigrationTest(unittest.TestCase):
@@ -2380,3 +2382,227 @@ class WebSearchResultShapeTest(unittest.TestCase):
             self.assertNotIn(secret, out)
         self.assertIn("q=keep", out)
         self.assertIn("bucket.s3.amazonaws.com/f.pdf", out)
+
+
+class PlatformSkillUpgradeTest(unittest.TestCase):
+    """DFX-76: built-in skills move to their current revision at start-up
+    (Web Research gains web_fetch), but never over the user's own edits or a
+    pending draft, and running it again changes nothing."""
+
+    def setUp(self):
+        self.root = tempfile.mkdtemp(prefix="skill-upgrade-", dir=_TMP)
+        os.chdir(self.root)
+        self._saved_db = db.DB_PATH
+        db.DB_PATH = os.path.join(self.root, "chatbot.db")
+        self.spec = next(s for s in skills._PLATFORM_SKILLS if s["id"] == "web-research")
+        old = skills._PLATFORM_SKILL_HISTORY["web-research"][0]
+        # An install from before DFX-76: Web Research seeded with revision 1.
+        with mock.patch.dict(self.spec, {k: old[k] for k in (*skills._REVISION_FIELDS, "body", "revision")}):
+            skills.ensure_platform_skills_seeded()
+
+    def tearDown(self):
+        db.DB_PATH = self._saved_db
+        os.chdir(_CWD)
+
+    def versions(self):
+        conn = db.connect()
+        try:
+            return conn.execute("SELECT version_number FROM skill_versions WHERE skill_id='web-research' "
+                                "ORDER BY version_number").fetchall()
+        finally:
+            conn.close()
+
+    def published_tools(self):
+        return sorted(skills.get_skill("web-research")["tools"])
+
+    def test_an_untouched_old_skill_is_upgraded_once(self):
+        self.assertEqual(self.published_tools(), ["web_search"])
+        self.assertEqual(skills.upgrade_platform_skills(), ["web-research"])
+        self.assertEqual(self.published_tools(), ["web_fetch", "web_search"])
+        self.assertEqual([v[0] for v in self.versions()], [1, 2])          # version 1 kept
+        with open(skills._file_path_for("platform", "web-research"), encoding="utf-8") as f:
+            draft = f.read()
+        self.assertIn("web_fetch", draft)
+        self.assertIn("version: 2", draft)
+        with self.assertNoLogs("skills_backend", level="WARNING"):      # idempotent, and silent
+            self.assertEqual(skills.upgrade_platform_skills(), [])
+        self.assertEqual([v[0] for v in self.versions()], [1, 2])
+        others = {s["id"]: s for s in skills._PLATFORM_SKILLS if s["id"] != "web-research"}
+        conn = db.connect()
+        try:
+            for slug in others:
+                self.assertEqual(conn.execute("SELECT current_version FROM skills WHERE id=?", (slug,)).fetchone()[0], 1)
+        finally:
+            conn.close()
+
+    def test_a_skill_the_user_edited_is_left_alone(self):
+        path = skills._file_path_for("platform", "web-research")
+        with open(path, encoding="utf-8") as f:
+            raw = f.read()
+        skills.update_skill_content("web-research", raw.replace("You are a research analyst.",
+                                                                "You are MY research analyst."))
+        skills.publish_skill("web-research")
+        with self.assertLogs("skills_backend", level="INFO") as logs:
+            self.assertEqual(skills.upgrade_platform_skills(), [])
+        self.assertIn("was customised", "\n".join(logs.output))
+        self.assertEqual(self.published_tools(), ["web_search"])
+        with open(path, encoding="utf-8") as f:
+            self.assertIn("MY research analyst", f.read())
+
+    def test_a_pending_draft_is_not_overwritten(self):
+        path = skills._file_path_for("platform", "web-research")
+        with open(path, encoding="utf-8") as f:
+            raw = f.read()
+        skills.update_skill_content("web-research", raw.replace("research analyst", "draft analyst"))
+        with self.assertLogs("skills_backend", level="WARNING") as logs:
+            self.assertEqual(skills.upgrade_platform_skills(), [])
+        self.assertIn("unpublished changes", "\n".join(logs.output))
+        with open(path, encoding="utf-8") as f:
+            self.assertIn("draft analyst", f.read())
+        self.assertEqual([v[0] for v in self.versions()], [1])
+
+    def file_text(self):
+        with open(skills._file_path_for("platform", "web-research"), encoding="utf-8") as f:
+            return f.read()
+
+    def test_a_rollback_after_the_upgrade_is_respected(self):
+        self.assertEqual(skills.upgrade_platform_skills(), ["web-research"])
+        skills.rollback_skill("web-research", 1)
+        self.assertEqual(skills.upgrade_platform_skills(), [])           # the user's choice stands
+        self.assertEqual(self.published_tools(), ["web_search"])
+        self.assertEqual([v[0] for v in self.versions()], [1, 2])         # no second "version 2"
+
+    def test_new_versions_are_numbered_after_the_highest_stored_one(self):
+        conn = db.connect()
+        try:  # an unrelated older experiment left version 2 and 3 behind; version 1 is live
+            for n in (2, 3):
+                conn.execute("INSERT INTO skill_versions (skill_id, version_number, content, published_at) "
+                             "SELECT skill_id, ?, content, published_at FROM skill_versions "
+                             "WHERE skill_id='web-research' AND version_number=1", (n,))
+            conn.commit()
+        finally:
+            conn.close()
+        self.assertEqual(skills.upgrade_platform_skills(), ["web-research"])
+        self.assertEqual([v[0] for v in self.versions()], [1, 2, 3, 4])
+        self.assertEqual(skills.get_skill("web-research")["current_version"], 4)
+
+    def test_a_metadata_only_edit_counts_as_customised(self):
+        raw = self.file_text()
+        skills.update_skill_content("web-research", raw.replace(
+            "Research a topic across the web and produce a structured findings report.",
+            "My team's research helper."))
+        skills.publish_skill("web-research")
+        self.assertEqual(skills.upgrade_platform_skills(), [])
+        self.assertIn("My team's research helper.", self.file_text())
+        self.assertEqual(self.published_tools(), ["web_search"])
+
+    def test_a_disabled_skill_is_left_alone_without_warnings(self):
+        skills.disable_skill("web-research")
+        with self.assertNoLogs("skills_backend", level="WARNING"):
+            self.assertEqual(skills.upgrade_platform_skills(), [])
+        self.assertEqual([v[0] for v in self.versions()], [1])
+
+    def test_a_failed_file_write_never_stops_start_up_and_changes_nothing(self):
+        before = self.file_text()
+        with mock.patch.object(skills, "_write_atomically", side_effect=PermissionError("read-only")), \
+                self.assertLogs("skills_backend", level="ERROR") as logs:
+            self.assertEqual(skills.upgrade_platform_skills(), [])       # no exception escapes
+        self.assertIn("Could not upgrade built-in skill web-research", "\n".join(logs.output))
+        self.assertEqual([v[0] for v in self.versions()], [1])            # database untouched
+        self.assertEqual(self.file_text(), before)
+        self.assertEqual(skills.upgrade_platform_skills(), ["web-research"])  # works once the disk is fine
+
+    def test_an_interrupted_upgrade_is_repaired_at_the_next_start(self):
+        real_replace = os.replace
+        calls = []
+
+        def fail_first(src, dst):
+            if not calls:
+                calls.append(1)
+                raise OSError("disk full")
+            return real_replace(src, dst)
+
+        with mock.patch.object(skills.os, "replace", side_effect=fail_first), \
+                self.assertLogs("skills_backend", level="ERROR"):
+            self.assertEqual(skills.upgrade_platform_skills(), [])
+        # The database moved to version 2 but the file and tools did not.
+        self.assertEqual([v[0] for v in self.versions()], [1, 2])
+        self.assertNotIn("web_fetch", self.file_text())
+        self.assertEqual(skills.upgrade_platform_skills(), [])           # the next start repairs it
+        self.assertIn("web_fetch", self.file_text())
+        self.assertEqual(self.published_tools(), ["web_fetch", "web_search"])
+        leftovers = [f for f in os.listdir(os.path.dirname(skills._file_path_for("platform", "web-research")))
+                     if f.endswith(".tmp")]
+        self.assertEqual(leftovers, [])
+
+    def test_a_concurrent_change_is_not_overwritten(self):
+        real_connect = db.connect
+
+        def racing_connect(*a, **k):
+            conn = real_connect(*a, **k)
+            # Another process publishes between our read and our update.
+            conn.execute("UPDATE skills SET current_version = 7 WHERE id='web-research'")
+            conn.commit()
+            return conn
+
+        before = self.file_text()
+        reads = []
+        original = skills._get_conn
+
+        def get_conn():
+            reads.append(1)
+            return racing_connect() if len(reads) == 2 else original()
+
+        with mock.patch.object(skills, "_get_conn", get_conn):
+            self.assertEqual(skills.upgrade_platform_skills(), [])
+        self.assertEqual([v[0] for v in self.versions()], [1])            # no version added
+        self.assertEqual(self.file_text(), before)                        # file untouched
+
+    def test_a_fresh_install_seeds_the_current_revision(self):
+        conn = db.connect()
+        try:
+            conn.execute("DELETE FROM skill_versions WHERE skill_id='web-research'")
+            conn.execute("DELETE FROM skills WHERE id='web-research'")
+            conn.commit()
+        finally:
+            conn.close()
+        skills.ensure_platform_skills_seeded()
+        self.assertEqual(self.published_tools(), ["web_fetch", "web_search"])
+        with self.assertNoLogs("skills_backend", level="WARNING"):
+            self.assertEqual(skills.upgrade_platform_skills(), [])
+
+    def test_the_upgraded_skill_reads_a_pasted_link_with_web_fetch(self):
+        from langchain_core.messages import AIMessage, ToolMessage
+        from core.tools import web_fetch
+        import tool_policy_backend
+        skills.upgrade_platform_skills()
+        tool_policy_backend.set_policy("web_fetch", "auto")
+        url = "https://bengali.news18.com/news/sports/story-3009729.html"
+        bound, sent = [], []
+        script = [AIMessage(content="", tool_calls=[{"name": "web_fetch", "id": "w1", "args": {"url": url}}])]
+
+        class FakeLLM:
+            model_name = "fake"
+
+            def bind_tools(self, tools, **kw):
+                bound.append(sorted(t.name for t in tools))
+
+                class Bound:
+                    def invoke(self, messages):
+                        sent.append(list(messages))
+                        return script.pop(0) if script else AIMessage(content="Summary of the page.")
+                return Bound()
+
+            def invoke(self, messages):
+                return AIMessage(content="Summary of the page.")
+
+        page = web_fetch._Page("Kapil Dev advises Gambhir", "Kapil Dev said the coach should ...", url, "web page")
+        with mock.patch.object(skills, "llm", FakeLLM()), mock.patch.object(web_fetch, "_read", return_value=page):
+            out = skills.execute_skill("web-research", f"{url} GIVE ME A SUMMARY", "t-upgrade")
+        self.assertIn("web_fetch", bound[0])
+        results = [m for m in sent[-1] if isinstance(m, ToolMessage)]
+        self.assertEqual(results[0].name, "web_fetch")
+        self.assertIn("Kapil Dev said the coach should", results[0].content)
+        self.assertEqual(out["content"], "Summary of the page.")
+        system = sent[0][0].content
+        self.assertIn("If the user shares a link, read it with the `web_fetch` tool first", system)
