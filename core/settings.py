@@ -13,6 +13,7 @@ Every variable, its default and how a bad value is treated:
 |---|---|---|
 | OPENAI_API_KEY, GROQ_API_KEY | unset | — |
 | DFX_ROUTER_MODEL | gpt-4.1-mini | empty → default |
+| DFX_TITLE_MODEL | the router model | empty → default; writes chat titles (DFX-140) |
 | NEO4J_URI, NEO4J_USERNAME, NEO4J_PASSWORD | unset | — |
 | NEO4J_DATABASE | neo4j | empty → default |
 | MAX_UPLOAD_MB (may be fractional) | 50 | non-number or ≤ 0 → default |
@@ -49,6 +50,7 @@ class Settings:
     openai_api_key: Optional[str] = None
     groq_api_key: Optional[str] = None
     router_model: str = DEFAULT_ROUTER_MODEL
+    title_model: str = DEFAULT_ROUTER_MODEL
     neo4j_uri: Optional[str] = None
     neo4j_username: Optional[str] = None
     neo4j_password: Optional[str] = None
@@ -139,6 +141,7 @@ def get_settings(env: Optional[Mapping[str, str]] = None) -> Settings:
         openai_api_key=_text(env, "OPENAI_API_KEY"),
         groq_api_key=_text(env, "GROQ_API_KEY"),
         router_model=_text(env, "DFX_ROUTER_MODEL") or DEFAULT_ROUTER_MODEL,
+        title_model=(_text(env, "DFX_TITLE_MODEL") or _text(env, "DFX_ROUTER_MODEL") or DEFAULT_ROUTER_MODEL),
         neo4j_uri=_text(env, "NEO4J_URI"),
         neo4j_username=_text(env, "NEO4J_USERNAME"),
         neo4j_password=_text(env, "NEO4J_PASSWORD"),

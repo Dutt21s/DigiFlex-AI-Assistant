@@ -50,12 +50,14 @@ router_llm = ChatOpenAI(
     **({"reasoning_effort": "none"} if ROUTER_MODEL.startswith(("gpt-5", "gpt-6", "o")) else {}),
 )
 
-title_llm = ChatOpenAI(
-    model=CHAT_MODEL,
-    max_tokens=100,
-    reasoning_effort="low",
-    temperature=0.3,
-)
+# Chat titles (DFX-140): a small, fast non-reasoning model by default
+# (DFX_TITLE_MODEL, else the router model). The old setup (gpt-6-luna with
+# temperature=0.3) was refused by the API on every call ("temperature does not
+# support 0.3"), so every chat kept its fallback title.
+from core.titles import title_llm_kwargs  # noqa: E402
+
+TITLE_MODEL = get_settings().title_model
+title_llm = ChatOpenAI(**title_llm_kwargs(TITLE_MODEL))
 
 
 # ========== RAG: document ingestion + retrieval ==========

@@ -370,6 +370,15 @@ def _m7_tool_events(conn) -> None:
     """)
 
 
+def _m8_thread_title_source(conn) -> None:
+    """Who wrote a chat's title (DFX-140): 'model' once the title model has
+    named it; NULL for the first-message title set when the chat starts.
+    Titles live only here, never in the graph state, so writing one can't
+    disturb a turn that is running or paused on an approval. Existing chats
+    start as NULL and get a model title after their next answer."""
+    _add_column(conn, "threads", "title_source", "TEXT")
+
+
 MIGRATIONS: list[tuple[int, str, Callable]] = [
     (1, "base tables", _m1_base_tables),
     (2, "scope by user and workspace", _m2_scope_by_user_and_workspace),
@@ -378,6 +387,7 @@ MIGRATIONS: list[tuple[int, str, Callable]] = [
     (5, "skill search index and routing log", _m5_skill_routing),
     (6, "document index status", _m6_document_index_status),
     (7, "tool audit events", _m7_tool_events),
+    (8, "thread title source", _m8_thread_title_source),
 ]
 
 
