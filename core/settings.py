@@ -22,6 +22,8 @@ Every variable, its default and how a bad value is treated:
 | CONTEXT_HISTORY_MAX_TOKENS | unset (model-aware budget) | non-integer or ≤ 0 → unset |
 | CONTEXT_TOOL_RESULT_MAX_TOKENS | unset (6000) | non-integer or ≤ 0 → unset |
 | DFX_TRUST_CONTEXT_HEADERS | off | only "1" turns it on |
+| WEB_FETCH_ALLOWED_DOMAINS | unset (any public site) | comma list; set → web_fetch opens only these domains and their subdomains (DFX-76) |
+| WEB_FETCH_BLOCKED_DOMAINS | unset | comma list; web_fetch never opens these domains or their subdomains (DFX-76) |
 | DFX_TIMEZONE | Asia/Kolkata | not an IANA zone name → default (DFX-79) |
 | ENV | production | anything but "dev" is production; ENV=dev shows dev-only tools (DFX-75) |
 """
@@ -59,6 +61,8 @@ class Settings:
     context_tool_result_max_tokens: Optional[int] = None
     trust_context_headers: bool = False
     timezone: str = DEFAULT_TIMEZONE
+    web_fetch_allowed_domains: tuple = ()
+    web_fetch_blocked_domains: tuple = ()
     env: str = "production"
 
     @property
@@ -98,6 +102,20 @@ def _positive_float(env: Mapping[str, str], name: str) -> Optional[float]:
     return value if value > 0 else None
 
 
+def _domains(env: Mapping[str, str], name: str) -> tuple:
+    """A comma-separated domain list, lower-case, without "*." or dots at
+    the ends; empty entries dropped (DFX-76)."""
+    out = []
+    for part in (env.get(name) or "").split(","):
+        d = part.strip().lower()
+        if d.startswith("*."):
+            d = d[2:]
+        d = d.strip(".")
+        if d and d not in out:
+            out.append(d)
+    return tuple(out)
+
+
 @lru_cache(maxsize=1)
 def known_zones() -> frozenset:
     """Every IANA zone name the zone database has, in its own spelling.
@@ -134,6 +152,8 @@ def get_settings(env: Optional[Mapping[str, str]] = None) -> Settings:
         context_tool_result_max_tokens=_positive_int(env, "CONTEXT_TOOL_RESULT_MAX_TOKENS"),
         trust_context_headers=(env.get("DFX_TRUST_CONTEXT_HEADERS") or "").strip() == "1",
         timezone=_timezone(env, "DFX_TIMEZONE") or DEFAULT_TIMEZONE,
+        web_fetch_allowed_domains=_domains(env, "WEB_FETCH_ALLOWED_DOMAINS"),
+        web_fetch_blocked_domains=_domains(env, "WEB_FETCH_BLOCKED_DOMAINS"),
         env=(env.get("ENV") or "").strip().lower() or "production",
     )
 

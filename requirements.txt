@@ -32,10 +32,13 @@ certifi==2026.7.22
     #   httpx
     #   langchain-openai
     #   requests
-charset-normalizer==3.5.1
+    #   trafilatura
+charset-normalizer==3.5.3
     # via
+    #   htmldate
     #   reportlab
     #   requests
+    #   trafilatura
 click==8.5.0
     # via
     #   ddgs
@@ -47,12 +50,16 @@ colorama==0.4.6 ; sys_platform == 'win32'
     # via
     #   tqdm
     #   typer
+courlan==1.5.0
+    # via trafilatura
 cuda-bindings==13.5.1 ; python_full_version < '3.15' and sys_platform == 'linux'
     # via torch
 cuda-pathfinder==1.10.2 ; python_full_version < '3.15' and sys_platform == 'linux'
     # via cuda-bindings
 cuda-toolkit==13.2.2 ; sys_platform == 'linux'
     # via torch
+dateparser==1.5.1
+    # via htmldate
 ddgs==9.16.1
     # via digiflex-ai-assistant
 distro==1.9.0
@@ -89,6 +96,8 @@ h11==0.16.0
     #   uvicorn
 hf-xet==1.8.2 ; platform_machine == 'AMD64' or platform_machine == 'aarch64' or platform_machine == 'amd64' or platform_machine == 'arm64' or platform_machine == 'x86_64'
     # via huggingface-hub
+htmldate==1.11.0
+    # via trafilatura
 httpcore==1.0.9
     # via httpx
 httpcore2==2.12.0 ; sys_platform != 'emscripten'
@@ -192,8 +201,11 @@ langsmith==0.11.2
 lxml==6.2.1
     # via
     #   ddgs
+    #   digiflex-ai-assistant
+    #   htmldate
     #   python-docx
     #   python-pptx
+    #   trafilatura
 markdown-it-py==4.4.0
     # via rich
 markupsafe==3.0.3
@@ -329,7 +341,10 @@ pypdf==6.21.4
 pytesseract==0.3.13
     # via digiflex-ai-assistant
 python-dateutil==2.9.0.post0
-    # via pandas
+    # via
+    #   dateparser
+    #   htmldate
+    #   pandas
 python-docx==1.2.0
     # via digiflex-ai-assistant
 python-dotenv==1.2.3
@@ -342,7 +357,9 @@ python-multipart==0.0.32
 python-pptx==1.0.2
     # via digiflex-ai-assistant
 pytz==2026.3.post1
-    # via neo4j
+    # via
+    #   dateparser
+    #   neo4j
 pyyaml==6.0.3
     # via
     #   digiflex-ai-assistant
@@ -355,6 +372,7 @@ pyyaml==6.0.3
     #   uvicorn
 regex==2026.7.19
     # via
+    #   dateparser
     #   tiktoken
     #   transformers
 reportlab==5.2.0
@@ -425,6 +443,8 @@ tqdm==4.70.0
     #   huggingface-hub
     #   sentence-transformers
     #   transformers
+trafilatura==2.4.0
+    # via digiflex-ai-assistant
 transformers==5.24.1
     # via sentence-transformers
 triton==3.9.0 ; python_full_version < '3.16' and sys_platform == 'linux'
@@ -462,11 +482,20 @@ typing-inspection==0.4.4
     #   pydantic
     #   pydantic-settings
 tzdata==2026.3 ; sys_platform == 'emscripten' or sys_platform == 'win32'
-    # via pandas
+    # via
+    #   pandas
+    #   tzlocal
+tzlocal==5.4.5
+    # via dateparser
 uharfbuzz==0.57.0
     # via digiflex-ai-assistant
-urllib3==2.7.0
-    # via requests
+urllib3==2.8.1
+    # via
+    #   courlan
+    #   digiflex-ai-assistant
+    #   htmldate
+    #   requests
+    #   trafilatura
 uuid-utils==0.17.0
     # via
     #   langchain-core

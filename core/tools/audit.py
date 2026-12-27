@@ -36,7 +36,10 @@ _SECRET_VALUE = re.compile(
     r"|AKIA[0-9A-Z]{16}|eyJ[A-Za-z0-9_\-]{10,}\.[A-Za-z0-9_\-]{10,}\.[A-Za-z0-9_\-]{10,}"
     r"|(?i:bearer)\s+[A-Za-z0-9._\-]{10,})")
 _SECRET_PAIR_TEXT = re.compile(
-    r"(?i)\b(password|passwd|pwd|secret|token|api[_-]?key|access[_-]?key|auth|client[_-]?secret)(\s*[:=]\s*)"
+    r"(?i)\b(password|passwd|pwd|secret|token|api[_-]?key|access[_-]?key|auth|client[_-]?secret"
+    # Signed-URL and OAuth parameters (DFX-76: web_fetch logs the links it opened).
+    r"|x-amz-signature|x-amz-credential|x-amz-security-token|x-goog-signature|x-goog-credential|signature|sig"
+    r"|access[_-]?token|id[_-]?token|refresh[_-]?token|session[_-]?id|code|key)(\s*[:=]\s*)"
     r"(\"[^\"]*\"|'[^']*'|[^\s,;&\"']+)")
 _PASSWORD_IS = re.compile(r"(?i)\b(password|passcode|pin)(\s+(?:is|was)\s+)(\S+)")
 REDACTED = "[redacted]"

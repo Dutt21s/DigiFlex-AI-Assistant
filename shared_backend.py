@@ -14,6 +14,7 @@ from dotenv import load_dotenv
 from core.settings import get_settings
 from pathlib import Path
 import pandas as pd
+import re
 import shutil
 import threading
 import os
@@ -382,9 +383,12 @@ def web_search(query: str) -> str:
 
     formatted = []
     for r in results:
-        title = r.get("title", "Untitled")
-        href = r.get("href", "")
-        body = r.get("body", "")
+        # Titles and snippets come from the pages themselves: collapse their
+        # whitespace so a snippet can't fake another result (with its own
+        # link) by containing the separator (DFX-76).
+        title = re.sub(r"\s+", " ", str(r.get("title") or "Untitled")).replace("](", "] (").strip()
+        href = re.sub(r"\s+", "", str(r.get("href") or ""))
+        body = re.sub(r"\s+", " ", str(r.get("body") or "")).strip()
         citation_tag = f"[{title}]({href})"
         formatted.append(
             f"{citation_tag}\n{body}\n"
