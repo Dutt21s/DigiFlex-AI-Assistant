@@ -1946,7 +1946,7 @@ class ToolsApiTest(ApiTestBase):
 
     def test_tools_list_keeps_every_old_field_and_adds_the_new_ones(self):
         tools = self.client.get("/api/tools").json()
-        self.assertEqual([t["name"] for t in tools], ["web_search", "retrieve_documents", "analyze_data", "generate_file", "current_time", "web_fetch"])
+        self.assertEqual([t["name"] for t in tools], ["web_search", "retrieve_documents", "analyze_data", "generate_file", "current_time", "web_fetch", "ask_user_question"])
         for t in tools:
             self.assertTrue(self.OLD_FIELDS <= set(t), t)
             self.assertEqual((t["available"], t["unavailable_reason"], t["activation"]), (True, None, "always"))
@@ -2830,3 +2830,101 @@ class PlatformSkillUpgradeTest(unittest.TestCase):
         self.assertEqual(out["content"], "Summary of the page.")
         system = sent[0][0].content
         self.assertIn("If the user shares a link, read it with the `web_fetch` tool first", system)
+
+
+class AskUserApiTest(ApiTestBase):
+    """DFX-78: answering a question card, and seeing it again after a reload."""
+
+    QUESTIONS = [{"header": "Format", "question": "Document or slides?", "multi_select": False,
+                  "options": [{"label": "Document", "description": ""}, {"label": "Slides", "description": ""}]}]
+
+    def new_chat(self, name):
+        import uuid
+        tid = f"{name}-{uuid.uuid4().hex[:8]}"
+        with mock.patch.object(api, "_stream_graph_events", lambda graph_input, t: iter(())):
+            self.assertEqual(self.client.post("/api/chat/stream", json={"thread_id": tid, "message": "hi"}).status_code, 200)
+        return tid
+
+    def paused_on_question(self):
+        return mock.patch.object(api, "_pending_approval", return_value={
+            "kind": "question", "tool_call_id": "q1", "questions": self.QUESTIONS})
+
+    def test_answer_resumes_with_checked_answers(self):
+        tid = self.new_chat("ans")
+        seen = []
+        with self.paused_on_question(), mock.patch.object(
+                api, "_stream_graph_events", lambda graph_input, t: seen.append(graph_input.resume) or iter(())):
+            r = self.client.post("/api/chat/answer", json={"thread_id": tid, "answers": [{"selected": ["Slides"]}]})
+            self.assertEqual(r.status_code, 200, r.text)
+            r = self.client.post("/api/chat/answer", json={"thread_id": tid, "answers": [{"other": "a memo"}]})
+            self.assertEqual(r.status_code, 200, r.text)
+            r = self.client.post("/api/chat/answer", json={"thread_id": tid, "skipped": True})
+            self.assertEqual(r.status_code, 200, r.text)
+        self.assertEqual(seen, [{"answers": [{"selected": ["Slides"], "other": None}]},
+                                {"answers": [{"selected": [], "other": "a memo"}]}, {"skipped": True}])
+
+    def test_bad_answers_and_wrong_states_are_refused(self):
+        tid = self.new_chat("bad")
+        with self.paused_on_question():
+            for body in ({"answers": [{"selected": ["Poster"]}]}, {"answers": []}, {"answers": [{"selected": []}]},
+                         {"answers": [{"selected": ["Slides", "Document"]}]}):
+                r = self.client.post("/api/chat/answer", json={"thread_id": tid, **body})
+                self.assertEqual(r.status_code, 400, body)
+            # A question is pending: the approval endpoint refuses.
+            self.assertEqual(self.client.post("/api/chat/approve", json={"thread_id": tid, "action": "approve"}).status_code, 409)
+        # Nothing pending: the answer endpoint refuses.
+        self.assertEqual(self.client.post("/api/chat/answer", json={"thread_id": tid, "skipped": True}).status_code, 409)
+        # Another user's chat: not found.
+        self.assertEqual(self.client.post("/api/chat/answer", json={"thread_id": "nope", "skipped": True}).status_code, 404)
+
+    def test_a_new_message_is_refused_while_a_card_waits(self):
+        tid = self.new_chat("busy")
+        with self.paused_on_question(), mock.patch.object(api, "_stream_graph_events", lambda g, t: iter(())):
+            r = self.client.post("/api/chat/stream", json={"thread_id": tid, "message": "something else"})
+        self.assertEqual(r.status_code, 409)
+        self.assertIn("waiting for your answer", r.text)
+        # Another user's chat id still gets 404, never a hint that it's paused.
+        bob = {"X-User-Id": "bob", "X-Workspace-Id": "acme"}
+        trust = mock.patch.dict(os.environ, {"DFX_TRUST_CONTEXT_HEADERS": "1"})
+        trust.start()
+        self.addCleanup(trust.stop)
+        with self.paused_on_question(), mock.patch.object(api, "_stream_graph_events", lambda g, t: iter(())):
+            r = self.client.post("/api/chat/stream", headers=bob, json={"thread_id": tid, "message": "hi"})
+        self.assertEqual(r.status_code, 404)
+
+    def test_pending_reader_tells_questions_from_approvals(self):
+        from types import SimpleNamespace as NS
+        def paused_on(value):
+            return mock.patch.object(api.chatbot, "get_state",
+                                     return_value=NS(tasks=[NS(interrupts=[NS(value=value)])]))
+        with paused_on({"kind": "question", "tool_call_id": "q1", "questions": self.QUESTIONS}):
+            self.assertEqual(api._pending_approval("t"),
+                             {"kind": "question", "tool_call_id": "q1", "questions": self.QUESTIONS})
+        call = {"tool_call_id": "c1", "tool_name": "generate_file", "tool_args": {"x": 1}, "risk": "write"}
+        with paused_on({"tool_calls": [call], "tool_name": "generate_file", "tool_args": {"x": 1}}):
+            pending = api._pending_approval("t")
+        self.assertEqual((pending["kind"], pending["tool_calls"]), ("approval", [call]))   # old shape kept
+        with mock.patch.object(api.chatbot, "get_state", return_value=NS(tasks=[])):
+            self.assertIsNone(api._pending_approval("t"))
+
+    def test_reload_shows_the_card_and_history_shows_the_exchange(self):
+        from langchain_core.messages import AIMessage, HumanMessage, ToolMessage
+        tid = self.new_chat("hist")
+        with self.paused_on_question():
+            self.assertEqual(self.client.get(f"/api/threads/{tid}/approval").json()["kind"], "question")
+        result = {"answers": [{"selected": ["Slides"], "other": None}]}
+        api.chatbot.update_state({"configurable": {"thread_id": tid}}, {"messages": [
+            HumanMessage(content="Write a report for the meeting"),
+            AIMessage(content="", tool_calls=[{"name": "ask_user_question", "args": {"questions": self.QUESTIONS},
+                                               "id": "q1"}]),
+            ToolMessage(content="The user answered: Slides", tool_call_id="q1", name="ask_user_question",
+                        artifact={"questions": self.QUESTIONS, "result": result}),
+            AIMessage(content="Here is the deck."),
+        ]})
+        msgs = self.client.get(f"/api/threads/{tid}/messages").json()
+        self.assertEqual([(m["role"], m["content"]) for m in msgs[-4:]], [
+            ("user", "Write a report for the meeting"),
+            ("assistant", "**Format** — Document or slides?"),
+            ("user", "Slides"),
+            ("assistant", "Here is the deck."),
+        ])

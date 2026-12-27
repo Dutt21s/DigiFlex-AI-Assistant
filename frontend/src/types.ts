@@ -53,7 +53,32 @@ export interface PendingToolCall {
   risk: ToolRisk;
 }
 
+// A question card (DFX-78): the assistant asks the user to choose.
+export interface QuestionOption {
+  label: string;
+  description?: string;
+}
+
+export interface UserQuestion {
+  header: string;
+  question: string;
+  options: QuestionOption[];
+  multi_select: boolean;
+}
+
+export interface PendingQuestion {
+  kind: "question";
+  tool_call_id: string;
+  questions: UserQuestion[];
+}
+
+export interface QuestionAnswer {
+  selected: string[];
+  other?: string | null;
+}
+
 export interface PendingApproval {
+  kind?: "approval";
   tool_calls: PendingToolCall[];
 }
 
@@ -157,7 +182,8 @@ export type ChatEvent =
   | { type: "skill_selected"; skill_id: string; skill_name: string; confidence: number | null; trigger: string | null }
   // A tool call inside a running skill (DFX-115), shown live by SkillSteps (DFX-121).
   | ({ type: "reasoning_step"; skill_id: string } & ReasoningStep)
-  | { type: "interrupt"; tool_calls: PendingToolCall[]; tool_name: string; tool_args: Record<string, any> }
+  | { type: "interrupt"; kind?: "approval"; tool_calls: PendingToolCall[]; tool_name: string; tool_args: Record<string, any> }
+  | { type: "interrupt"; kind: "question"; tool_call_id: string; questions: UserQuestion[] }
   | { type: "done"; full_text: string; title: string | null }
   // A new chat's model-written title, sent after "done" (DFX-140).
   | { type: "title"; title: string }

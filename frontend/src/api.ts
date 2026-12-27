@@ -6,6 +6,8 @@ import type {
   KgInfo,
   Message,
   PendingApproval,
+  PendingQuestion,
+  QuestionAnswer,
   Skill,
   ThreadSummary,
   ToolDecision,
@@ -73,6 +75,10 @@ export const streamChat = (threadId: string, message: string, attachments: Attac
 export const streamApprove = (threadId: string, decisions: Record<string, ToolDecision>) =>
   streamSSE<ChatEvent>("/api/chat/approve", { thread_id: threadId, decisions });
 
+// Answer the question card a chat is paused on (DFX-78), or skip it.
+export const streamAnswer = (threadId: string, body: { answers?: QuestionAnswer[]; skipped?: boolean }) =>
+  streamSSE<ChatEvent>("/api/chat/answer", { thread_id: threadId, ...body });
+
 export const streamKgBuild = (filename: string) =>
   streamSSE<KgBuildEvent>(`/api/kg/${encodeURIComponent(filename)}/build`, {});
 
@@ -85,7 +91,7 @@ export const searchThreads = (query: string, offset = 0, signal?: AbortSignal) =
   );
 export const deleteThread = (id: string) => req(`/api/threads/${id}`, { method: "DELETE" });
 export const getThreadApproval = (id: string) =>
-  req<PendingApproval | null>(`/api/threads/${id}/approval`);
+  req<PendingApproval | PendingQuestion | null>(`/api/threads/${id}/approval`);
 export const getThreadMessages = (id: string) => req<Message[]>(`/api/threads/${id}/messages`);
 export const getThreadActivity = (id: string) => req<import("./types").ThreadActivity>(`/api/threads/${id}/activity`);
 export const finalizeTitle = (id: string) =>

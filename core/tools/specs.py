@@ -153,3 +153,23 @@ register(ToolSpec(
     max_output_tokens=15_000,
     citation="web",
 ))
+
+register(ToolSpec(
+    name="ask_user_question",
+    label="Ask you a question",
+    description="Asks you to choose on a short card when a decision is yours, instead of guessing.",
+    loader="core.tools.ask_user:ask_user_question",
+    category="general",
+    risk="internal",
+    runs_in="server",
+    prompt=("ask_user_question — show the user 1–4 multiple-choice questions on a card and wait for the "
+            "answers. Use it ONLY to choose between real alternatives for substantial work, when the decision is "
+            "genuinely theirs and a wrong guess would waste it (e.g. 'write a report for the meeting': a document "
+            "or slides? for which audience?). Don't ask for facts or details you lack: for short writing (posts, "
+            "emails, messages) write it with clear placeholders like [product name] and say what to fill in. If "
+            "the request is clear, or you can make a sensible choice, don't ask: do the work and state your "
+            "assumption. Call it on its own, not together with other tools."),
+    surfaces=frozenset({"chat"}),   # skills can't pause for an answer
+    timeout_s=5,
+    max_output_tokens=2_000,
+))
