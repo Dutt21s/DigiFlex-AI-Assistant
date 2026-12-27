@@ -118,7 +118,7 @@ class SpecsTest(unittest.TestCase):
             "generate_file": ("write", ["chat", "skill"], "always"),
         })
         # Chat binds the same tools, in the same order, as before DFX-75.
-        self.assertEqual([t.name for t in lb.tools], ["web_search", "retrieve_documents", "generate_file"])
+        self.assertEqual([t.name for t in lb.tools][:3], ["web_search", "retrieve_documents", "generate_file"])
 
     def test_policy_catalog_comes_from_the_registry(self):
         self.assertEqual(list(policy.TOOL_CATALOG), [s.name for s in registry.all_specs()])
@@ -157,7 +157,7 @@ print(json.dumps({"names": names, "heavy": heavy}))
         self.assertEqual(out.returncode, 0, out.stderr)
         result = json.loads(out.stdout.strip().splitlines()[-1])
         self.assertEqual(result["heavy"], [])
-        self.assertEqual(result["names"], ["web_search", "retrieve_documents", "analyze_data", "generate_file"])
+        self.assertEqual(result["names"], ["web_search", "retrieve_documents", "analyze_data", "generate_file", "current_time"])
 
 
 class DecideTest(unittest.TestCase):

@@ -1819,7 +1819,7 @@ class ToolsApiTest(ApiTestBase):
 
     def test_tools_list_keeps_every_old_field_and_adds_the_new_ones(self):
         tools = self.client.get("/api/tools").json()
-        self.assertEqual([t["name"] for t in tools], ["web_search", "retrieve_documents", "analyze_data", "generate_file"])
+        self.assertEqual([t["name"] for t in tools], ["web_search", "retrieve_documents", "analyze_data", "generate_file", "current_time"])
         for t in tools:
             self.assertTrue(self.OLD_FIELDS <= set(t), t)
             self.assertEqual((t["available"], t["unavailable_reason"], t["activation"]), (True, None, "always"))

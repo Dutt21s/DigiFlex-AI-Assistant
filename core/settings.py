@@ -22,10 +22,12 @@ Every variable, its default and how a bad value is treated:
 | CONTEXT_HISTORY_MAX_TOKENS | unset (model-aware budget) | non-integer or ≤ 0 → unset |
 | CONTEXT_TOOL_RESULT_MAX_TOKENS | unset (6000) | non-integer or ≤ 0 → unset |
 | DFX_TRUST_CONTEXT_HEADERS | off | only "1" turns it on |
+| DFX_TIMEZONE | Asia/Kolkata | not an IANA zone name → default (DFX-79) |
 | ENV | production | anything but "dev" is production; ENV=dev shows dev-only tools (DFX-75) |
 """
 import os
 from dataclasses import dataclass
+from functools import lru_cache
 from pathlib import Path
 from typing import Mapping, Optional
 
@@ -35,6 +37,7 @@ DEFAULT_MAX_UPLOAD_MB = 50.0
 DEFAULT_MAX_OCR_PAGES = 50
 DEFAULT_OCR_TIMEOUT_S = 30
 DEFAULT_ATTACHMENT_INLINE_MAX_TOKENS = 15000
+DEFAULT_TIMEZONE = "Asia/Kolkata"
 
 ENV_FILE = Path(__file__).resolve().parent.parent / ".env"
 
@@ -55,6 +58,7 @@ class Settings:
     context_history_max_tokens: Optional[int] = None
     context_tool_result_max_tokens: Optional[int] = None
     trust_context_headers: bool = False
+    timezone: str = DEFAULT_TIMEZONE
     env: str = "production"
 
     @property
@@ -94,6 +98,22 @@ def _positive_float(env: Mapping[str, str], name: str) -> Optional[float]:
     return value if value > 0 else None
 
 
+@lru_cache(maxsize=1)
+def known_zones() -> frozenset:
+    """Every IANA zone name the zone database has, in its own spelling.
+    Read on first use, never at import (DFX-79)."""
+    from zoneinfo import available_timezones
+
+    return frozenset(available_timezones())
+
+
+def _timezone(env: Mapping[str, str], name: str) -> Optional[str]:
+    """An IANA zone name the zone database knows, spelled exactly (DFX-79),
+    else None."""
+    raw = (env.get(name) or "").strip()
+    return raw if raw in known_zones() else None
+
+
 def get_settings(env: Optional[Mapping[str, str]] = None) -> Settings:
     """Settings from `env` (default: the process environment, read now)."""
     env = os.environ if env is None else env
@@ -113,6 +133,7 @@ def get_settings(env: Optional[Mapping[str, str]] = None) -> Settings:
         context_history_max_tokens=_positive_int(env, "CONTEXT_HISTORY_MAX_TOKENS"),
         context_tool_result_max_tokens=_positive_int(env, "CONTEXT_TOOL_RESULT_MAX_TOKENS"),
         trust_context_headers=(env.get("DFX_TRUST_CONTEXT_HEADERS") or "").strip() == "1",
+        timezone=_timezone(env, "DFX_TIMEZONE") or DEFAULT_TIMEZONE,
         env=(env.get("ENV") or "").strip().lower() or "production",
     )
 
