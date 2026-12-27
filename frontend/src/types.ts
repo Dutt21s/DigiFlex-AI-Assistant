@@ -139,7 +139,16 @@ export interface KgInfo {
 }
 
 // Everything the right-hand activity panel shows for one conversation.
+// The assistant's checklist for multi-step work (DFX-77).
+export interface TodoItem {
+  id: string;
+  title: string;
+  status: "pending" | "in_progress" | "done" | "blocked";
+  note?: string;
+}
+
 export interface ThreadActivity {
+  todos?: TodoItem[];
   skills: { name: string }[];
   tools: { id: string; name: string; detail: string; status: "used" | "skipped" | "waiting" }[];
   input_files: string[];
@@ -187,6 +196,10 @@ export type ChatEvent =
   | { type: "done"; full_text: string; title: string | null }
   // A new chat's model-written title, sent after "done" (DFX-140).
   | { type: "title"; title: string }
+  // The checklist changed (DFX-77).
+  | { type: "todo_updated"; todos: TodoItem[] }
+  // Drop the answer text streamed so far: the assistant went back to finish its checklist (DFX-77).
+  | { type: "retract" }
   | { type: "error"; message: string };
 
 export type KgBuildEvent =

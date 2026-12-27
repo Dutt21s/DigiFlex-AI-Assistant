@@ -2017,3 +2017,16 @@ a.activity-item-title:hover { text-decoration: underline; }
 .skill-steps-done > summary:focus-visible { outline: 2px solid currentColor; outline-offset: 2px; border-radius: 4px; }
 .skill-steps-done .skill-steps-list { margin-top: 4px; padding-left: 4px; }
 @media (prefers-reduced-motion: reduce) { .skill-step-spin { animation: none; } }
+
+/* The assistant's checklist in the activity panel (DFX-77). */
+.todo-list { list-style: none; margin: 0; padding: 0; display: flex; flex-direction: column; gap: 6px; }
+.todo-item { display: flex; gap: 8px; align-items: flex-start; font-size: 13px; }
+.todo-mark { width: 14px; flex: none; text-align: center; color: var(--muted); }
+.todo-in_progress .todo-mark { color: var(--accent); }
+.todo-done .todo-mark { color: #3fb950; }
+.todo-blocked .todo-mark { color: #d29922; }
+.todo-text { display: flex; flex-direction: column; gap: 2px; min-width: 0; }
+.todo-done .todo-title { color: var(--muted); text-decoration: line-through; }
+.todo-in_progress .todo-title { font-weight: 600; }
+.todo-note { font-size: 12px; color: var(--muted); }
+.todo-progress { display: flex; align-items: center; gap: 6px; }

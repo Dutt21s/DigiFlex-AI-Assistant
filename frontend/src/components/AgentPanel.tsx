@@ -1,8 +1,27 @@
 import type { ReactNode } from "react";
-import { FileDown, Paperclip, Sparkles, Wrench } from "lucide-react";
-import type { DocumentItem, ThreadActivity } from "../types";
+import { FileDown, ListChecks, Paperclip, Sparkles, Wrench } from "lucide-react";
+import type { DocumentItem, ThreadActivity, TodoItem } from "../types";
 
-export const EMPTY_ACTIVITY: ThreadActivity = { skills: [], tools: [], input_files: [], output_files: [] };
+export const EMPTY_ACTIVITY: ThreadActivity = { todos: [], skills: [], tools: [], input_files: [], output_files: [] };
+
+// The checklist tools (DFX-77) show as the Plan, not as tools used.
+const CHECKLIST_TOOLS = new Set(["todo_write", "todo_update", "todo_read"]);
+
+const TODO_MARK: Record<TodoItem["status"], { mark: string; label: string }> = {
+  pending: { mark: "○", label: "To do" },
+  in_progress: { mark: "◐", label: "In progress" },
+  done: { mark: "✓", label: "Done" },
+  blocked: { mark: "⚠", label: "Blocked" },
+};
+
+/** "Step 2 of 4: Compare with Q2" while work is open, else null (DFX-77). */
+export function todoProgress(todos: TodoItem[] | undefined): string | null {
+  if (!todos?.length) return null;
+  const open = todos.findIndex((t) => t.status === "in_progress");
+  const next = open >= 0 ? open : todos.findIndex((t) => t.status === "pending");
+  if (next < 0) return null;
+  return `Step ${next + 1} of ${todos.length}: ${todos[next].title}`;
+}
 
 const TOOL_LABELS: Record<string, string> = {
   web_search: "Web search",
@@ -37,6 +56,26 @@ export function AgentPanel({
   return (
     <div className="activity-panel">
       <h2>Conversation activity</h2>
+      {(activity.todos?.length ?? 0) > 0 && (
+        <section className="activity-section" aria-label="Plan">
+          <h3><ListChecks size={15} /><span>Plan</span>
+            <span className="activity-count">
+              {activity.todos!.filter((t) => t.status === "done").length}/{activity.todos!.length}
+            </span>
+          </h3>
+          <ul className="todo-list">
+            {activity.todos!.map((t) => (
+              <li key={t.id} className={`todo-item todo-${t.status}`}>
+                <span className="todo-mark" role="img" aria-label={TODO_MARK[t.status].label}>{TODO_MARK[t.status].mark}</span>
+                <span className="todo-text">
+                  <span className="todo-title">{t.title}</span>
+                  {t.note && <span className="todo-note">{t.note}</span>}
+                </span>
+              </li>
+            ))}
+          </ul>
+        </section>
+      )}
       <Section icon={<Sparkles size={15} />} title="Skills" count={activity.skills.length} empty="No skills used yet.">
         {activity.skills.map((skill) => (
           <li key={skill.name} className="activity-item">
@@ -44,8 +83,8 @@ export function AgentPanel({
           </li>
         ))}
       </Section>
-      <Section icon={<Wrench size={15} />} title="Tools" count={activity.tools.length} empty="No tools used yet.">
-        {activity.tools.map((tool) => (
+      <Section icon={<Wrench size={15} />} title="Tools" count={activity.tools.filter((t) => !CHECKLIST_TOOLS.has(t.name)).length} empty="No tools used yet.">
+        {activity.tools.filter((t) => !CHECKLIST_TOOLS.has(t.name)).map((tool) => (
           <li key={tool.id} className="activity-item">
             <span className="activity-item-title">{TOOL_LABELS[tool.name] ?? tool.name}</span>
           </li>

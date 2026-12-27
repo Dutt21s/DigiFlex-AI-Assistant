@@ -1,7 +1,7 @@
 from langgraph.graph import StateGraph, START, END
 from langgraph.types import interrupt, Command
 from typing import TypedDict, Annotated, Optional, Literal
-from langchain_core.messages import BaseMessage, HumanMessage, AIMessage, SystemMessage, ToolMessage
+from langchain_core.messages import BaseMessage, HumanMessage, AIMessage, RemoveMessage, SystemMessage, ToolMessage
 from langgraph.checkpoint.sqlite import SqliteSaver
 from langgraph.graph.message import add_messages
 from datetime import datetime
@@ -19,7 +19,7 @@ import context_backend
 import threads_backend
 import db
 import attachments
-from core.tools import ask_user, registry, runner, web_fetch
+from core.tools import ask_user, registry, runner, todo, web_fetch
 from core.settings import get_settings
 from core import titles
 from core.tools.registry import ToolContext
@@ -157,6 +157,15 @@ class ChatState(TypedDict):
     # The skill that answered the previous turn (None after a chat turn), so
     # a follow-up like "make it shorter" can stay with it (DFX-41).
     last_skill_id: Optional[str]
+    # The assistant's checklist for multi-step work (DFX-77), shown in the
+    # activity panel. Kept across turns until replaced.
+    todos: Optional[list]
+    # Per turn (reset by the router): the checklist was written or updated
+    # this turn; reminders sent for open items; a reminder is due on the next
+    # model call (never stored as a message).
+    todos_touched: Optional[bool]
+    todo_nudges: Optional[int]
+    todo_reminder: Optional[bool]
 
 
 # ========== Agent Skills: router + execution node ==========
@@ -168,13 +177,15 @@ class ChatState(TypedDict):
 # skill routes to the unchanged chat_node.
 
 _NO_SKILL = {"active_skill_id": None, "active_skill_confidence": None, "active_skill_trigger": None}
+# Every turn starts with a clean finish guard (DFX-77).
+_TURN_RESET = {"todos_touched": False, "todo_nudges": 0, "todo_reminder": False}
 
 
 def skill_router_node(state: ChatState, config=None):
     messages = state["messages"]
     last_human = next((m for m in reversed(messages) if isinstance(m, HumanMessage)), None)
     if last_human is None or not (last_human.content or attachments.attachments_of(last_human)):
-        return {**_NO_SKILL, "last_skill_id": None}
+        return {**_NO_SKILL, "last_skill_id": None, **_TURN_RESET}
     thread_id = (config or {}).get("configurable", {}).get("thread_id", "")
     try:
         route = skill_routing.route(
@@ -184,11 +195,11 @@ def skill_router_node(state: ChatState, config=None):
         )
     except Exception:  # routing must never break a reply: chat answers instead
         logging.getLogger(__name__).exception("Skill routing failed; answering with chat")
-        return {**_NO_SKILL, "last_skill_id": None}
+        return {**_NO_SKILL, "last_skill_id": None, **_TURN_RESET}
     if route.skill_id is None:
-        return {**_NO_SKILL, "last_skill_id": None}
+        return {**_NO_SKILL, "last_skill_id": None, **_TURN_RESET}
     return {"active_skill_id": route.skill_id, "active_skill_confidence": route.confidence,
-            "active_skill_trigger": route.trigger, "last_skill_id": route.skill_id}
+            "active_skill_trigger": route.trigger, "last_skill_id": route.skill_id, **_TURN_RESET}
 
 
 def route_after_skill_router(state: ChatState):
@@ -210,6 +221,8 @@ def skill_execution_node(state: ChatState, config):
         attached_files=attachments.thread_attachments(state["messages"]),
         message_attachments=attachments.attachments_of(last_human) if last_human else [],
         on_step=_skill_step_writer(),
+        todos=state.get("todos"), on_todos=_send_todos,   # the checklist works in skills too (DFX-77)
+        on_retract=_send_retract,
     )
 
     ai_msg = AIMessage(
@@ -222,7 +235,11 @@ def skill_execution_node(state: ChatState, config):
         },
     )
     # Reset routing state so the next turn starts from a clean slate.
-    return {"messages": [ai_msg], "active_skill_id": None, "active_skill_confidence": None, "active_skill_trigger": None}
+    update = {"messages": [ai_msg], "active_skill_id": None, "active_skill_confidence": None,
+              "active_skill_trigger": None}
+    if result.get("todos") is not None:
+        update.update(todos=result["todos"], todos_touched=True)
+    return update
 
 
 SKILL_STEP_KIND = "skill_step"
@@ -267,8 +284,13 @@ def prepare_model_input(messages, enabled_tools) -> list[BaseMessage]:
 def chat_node(state: ChatState, config=None):
     enabled = active_tools(_chat_context(state, config))
     model = llm.bind_tools(enabled) if enabled else llm
-    response = model.invoke(prepare_model_input(state['messages'], enabled))
-    return {"messages": [response]}
+    model_input = prepare_model_input(state['messages'], enabled)
+    if state.get("todo_reminder"):
+        # The model tried to finish with checklist items open (DFX-77): this
+        # call alone gets a reminder; it's never stored in the conversation.
+        model_input = [*model_input, HumanMessage(content=todo.reminder(state.get("todos") or []))]
+    response = model.invoke(model_input)
+    return {"messages": [response], "todo_reminder": False}
 
 
 def route_after_chat(state: ChatState):
@@ -281,7 +303,41 @@ def route_after_chat(state: ChatState):
         if any(tc["name"] == ask_user.TOOL_NAME for tc in last_message.tool_calls):
             return "ask_user"
         return "human_review"
+    # Finishing with checklist items still open (written or updated this
+    # turn): remind the model, at most twice per turn (DFX-77).
+    if (state.get("todos_touched") and todo.open_items(state.get("todos"))
+            and (state.get("todo_nudges") or 0) < MAX_TODO_REMINDERS
+            and not _user_declined_this_turn(state["messages"])):
+        return "todo_nudge"
     return END
+
+
+def _user_declined_this_turn(messages) -> bool:
+    """The user skipped a tool, or a tool they switched off was refused, since
+    their last message: no reminder then, or it would push the model to ask
+    again or work around them (DFX-77 review)."""
+    for m in reversed(messages):
+        if isinstance(m, HumanMessage):
+            return False
+        if isinstance(m, ToolMessage) and (m.additional_kwargs or {}).get("skip_reason") in ("user", "blocked"):
+            return True
+    return False
+
+
+MAX_TODO_REMINDERS = 2
+
+
+def todo_nudge_node(state: ChatState):
+    """Sends the model back with a reminder about open checklist items
+    (DFX-77). The reminder goes into the next model call only. The early
+    answer is withdrawn (from the chat and from the screen), so the turn ends
+    with one answer, not two."""
+    early = state["messages"][-1]
+    _send_retract()
+    update = {"todo_nudges": (state.get("todo_nudges") or 0) + 1, "todo_reminder": True}
+    if isinstance(early, AIMessage) and not early.tool_calls and early.id:
+        update["messages"] = [RemoveMessage(id=early.id)]
+    return update
 
 
 SKIPPED_TEXT = (
@@ -330,7 +386,26 @@ def ask_user_node(state: ChatState, config) -> Command[Literal["chat_node"]]:
         return _skip_message(tc, text, reason)
 
     policies = tool_policy_backend.get_policies()
-    other_calls = [tc for tc in calls if tc["name"] != ask_user.TOOL_NAME]
+    # Checklist calls beside the question are applied (pure state), so the plan
+    # shows while the card waits (DFX-77); the other calls wait for the answer.
+    checklist_calls = [tc for tc in calls if tc["name"] in todo.TOOL_NAMES]
+    other_calls = [tc for tc in calls if tc["name"] != ask_user.TOOL_NAME and tc["name"] not in todo.TOOL_NAMES]
+    plan, plan_changed, plan_results = list(state.get("todos") or []), False, []
+    for tc in checklist_calls:
+        plan, changed, res = _apply_checklist_call(plan, tc)
+        plan_changed = plan_changed or changed
+        plan_results.append((tc, res))
+    plan_messages = [ToolMessage(content=r.content, tool_call_id=tc["id"], name=tc["name"],
+                                 status="success" if r.status == "ok" else "error") for tc, r in plan_results]
+    plan_update = {"todos": plan, "todos_touched": True} if plan_changed else {}
+    if plan_changed:
+        _send_todos(plan)
+
+    def audit_plan():
+        for tc, r in plan_results:
+            runner.record_run(registry.get(tc["name"]) or registry.fallback_spec(tc["name"]), r, source="chat",
+                              decision="auto", policy="auto", thread_id=thread_id, tool_call_id=tc["id"],
+                              args=tc["args"])
 
     def others_note(shown: bool) -> list:
         """Notes for the other calls in this step: none of them runs now. A
@@ -360,8 +435,10 @@ def ask_user_node(state: ChatState, config) -> Command[Literal["chat_node"]]:
         runner.record_run(spec, None, source="chat", decision="blocked", policy="", thread_id=thread_id,
                           tool_call_id=first["id"], args=first["args"])
         audit_others()
-        return Command(goto="chat_node",
-                       update={"messages": [note(first, NOT_OFFERED_TEXT, "not_offered"), *others_note(False)]})
+        audit_plan()
+        return Command(goto="chat_node", update={
+            "messages": [note(first, NOT_OFFERED_TEXT, "not_offered"), *others_note(False), *plan_messages],
+            **plan_update})
     try:
         questions = ask_user.parse_questions(first["args"])
     except ValueError as e:
@@ -372,7 +449,9 @@ def ask_user_node(state: ChatState, config) -> Command[Literal["chat_node"]]:
                           source="chat", decision="auto", policy="auto", thread_id=thread_id,
                           tool_call_id=first["id"], args=first["args"])
         audit_others()
-        return Command(goto="chat_node", update={"messages": [msg, *others_note(False)]})
+        audit_plan()
+        return Command(goto="chat_node", update={"messages": [msg, *others_note(False), *plan_messages],
+                                                 **plan_update})
 
     resume_value = interrupt({"kind": "question", "tool_call_id": first["id"], "questions": questions})
 
@@ -385,7 +464,9 @@ def ask_user_node(state: ChatState, config) -> Command[Literal["chat_node"]]:
                       decision="skipped" if result.get("skipped") else "auto", policy="auto",
                       thread_id=thread_id, tool_call_id=first["id"], args=first["args"])
     audit_others()
-    return Command(goto="chat_node", update={"messages": [answer, *others_note(True)]})
+    audit_plan()
+    return Command(goto="chat_node", update={"messages": [answer, *others_note(True), *plan_messages],
+                                             **plan_update})
 
 
 def _chat_context(state, config) -> ToolContext:
@@ -442,7 +523,7 @@ def human_review_node(state: ChatState, config) -> Command[Literal["tools", "cha
             blocked_calls.append(tc)
         elif tc["name"] not in offered:
             not_offered.append(tc)
-        elif policy == "ask":
+        elif policy == "ask" and tc["name"] not in todo.TOOL_NAMES:  # the checklist never waits (DFX-77)
             ask_calls.append(tc)
         else:
             auto_calls.append(tc)
@@ -532,6 +613,21 @@ def _last_ai_index(messages) -> int:
     return next(i for i in range(len(messages) - 1, -1, -1) if isinstance(messages[i], AIMessage))
 
 
+def _apply_checklist_call(todos: list, tc: dict):
+    """(new list, changed, ToolResult) for one checklist call (DFX-77)."""
+    try:
+        changed = False
+        if tc["name"] == todo.WRITE:
+            todos, changed = todo.apply_write(tc["args"]), True
+        elif tc["name"] == todo.UPDATE:
+            todos, changed = todo.apply_update(todos, tc["args"]), True
+        text = todo.render(todos)
+        return todos, changed, runner.ToolResult(content=text, status="ok", output_chars=len(text))
+    except ValueError as e:
+        return todos, False, runner.ToolResult(content=f"Error running {tc['name']}: {e}", status="error",
+                                               error=str(e))
+
+
 def tools_node(state: ChatState, config):
     """Runs every tool call on the latest AIMessage that doesn't already have
     a ToolMessage (i.e. wasn't skipped or blocked in human_review), through
@@ -551,13 +647,18 @@ def tools_node(state: ChatState, config):
     # web_fetch opens only links from this conversation (DFX-76).
     config = web_fetch.config_with_urls(config, messages)
     results, read_types = [], set()
+    todos, todos_changed = list(state.get("todos") or []), False
     for tc in messages[ai_idx].tool_calls:
         if tc["id"] in answered:
             continue
         spec = registry.get(tc["name"]) or registry.fallback_spec(tc["name"])
         tool = _tool(tc["name"]) if tc["name"] in offered else None
         d = decisions.get(tc["id"]) or {"decision": "auto", "policy": "auto"}
-        if tool is None:
+        if tool is not None and tc["name"] in todo.TOOL_NAMES:
+            # The checklist (DFX-77) is graph state: applied here, not run.
+            todos, changed, result = _apply_checklist_call(todos, tc)
+            todos_changed = todos_changed or changed
+        elif tool is None:
             result = runner.ToolResult(content=f"Error running {tc['name']}: not available in this conversation",
                                        status="error", error="not offered")
         else:
@@ -570,7 +671,34 @@ def tools_node(state: ChatState, config):
             read_types |= registry.file_types_read(spec, tc["args"], result.content)
         results.append(ToolMessage(content=result.content, tool_call_id=tc["id"], name=tc["name"],
                                    status="success" if result.status == "ok" else "error"))
-    return {"messages": results, "activated_file_types": sorted(read_types), "tool_decisions": {}}
+    update = {"messages": results, "activated_file_types": sorted(read_types), "tool_decisions": {}}
+    if todos_changed:
+        update.update(todos=todos, todos_touched=True)
+        _send_todos(todos)
+    return update
+
+
+TODO_EVENT_KIND = "todo"
+RETRACT_EVENT_KIND = "retract"
+
+
+def _send_retract() -> None:
+    """Tells the page to drop the answer text streamed so far this turn: the
+    model was sent back to finish its checklist (DFX-77)."""
+    try:
+        from langgraph.config import get_stream_writer
+        get_stream_writer()({"kind": RETRACT_EVENT_KIND})
+    except Exception:
+        pass
+
+
+def _send_todos(todos: list) -> None:
+    """The checklist on LangGraph's custom stream, for the live panel (DFX-77)."""
+    try:
+        from langgraph.config import get_stream_writer
+        get_stream_writer()({"kind": TODO_EVENT_KIND, "todos": todos})
+    except Exception:  # outside a streamed run (tests, invoke): nothing to send
+        pass
 
 
 def tool_status_for_thread(thread_id: str) -> ToolContext:
@@ -595,6 +723,7 @@ graph.add_node("skill_execution", skill_execution_node)
 graph.add_node("chat_node", chat_node)
 graph.add_node("human_review", human_review_node)
 graph.add_node("ask_user", ask_user_node)
+graph.add_node("todo_nudge", todo_nudge_node)
 graph.add_node("tools", tools_node)
 
 # Every turn enters through the Skill Router first. A confident match
@@ -607,6 +736,7 @@ graph.add_edge("skill_execution", END)
 
 graph.add_conditional_edges("chat_node", route_after_chat)
 graph.add_edge("tools", "chat_node")
+graph.add_edge("todo_nudge", "chat_node")
 
 chatbot = graph.compile(checkpointer=checkpointer)
 

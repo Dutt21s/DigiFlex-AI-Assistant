@@ -157,7 +157,7 @@ print(json.dumps({"names": names, "heavy": heavy}))
         self.assertEqual(out.returncode, 0, out.stderr)
         result = json.loads(out.stdout.strip().splitlines()[-1])
         self.assertEqual(result["heavy"], [])
-        self.assertEqual(result["names"], ["web_search", "retrieve_documents", "analyze_data", "generate_file", "current_time", "web_fetch", "ask_user_question"])
+        self.assertEqual(result["names"], ["web_search", "retrieve_documents", "analyze_data", "generate_file", "current_time", "web_fetch", "ask_user_question", "todo_write", "todo_update", "todo_read"])
 
 
 class DecideTest(unittest.TestCase):

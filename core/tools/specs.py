@@ -175,3 +175,52 @@ register(ToolSpec(
     timeout_s=5,
     max_output_tokens=2_000,
 ))
+
+# The checklist (DFX-77): applied by the chat graph's tool step and by the skill
+# loop (never run as functions); every skill gets it, outside its own tool list.
+register(ToolSpec(
+    name="todo_write",
+    label="Plan with a checklist",
+    description="Shows the steps of a longer task as a checklist you can follow.",
+    loader="core.tools.todo:todo_write",
+    category="general",
+    risk="internal",
+    runs_in="server",
+    prompt=("todo_write — when a request has 3 or more distinct steps (e.g. look things up, then compare, "
+            "then write, then create a file), call todo_write FIRST, before any other tool, with a short "
+            "checklist of the steps (the user sees it), then work through it, updating each item with todo_update "
+            "(in_progress when you start it, done when it's finished, blocked with a note if it can't be done). "
+            "Don't give your final answer while items are still open. Never use it for simple questions or "
+            "one-step requests."),
+    surfaces=frozenset({"chat", "skill"}),
+    timeout_s=5,
+    max_output_tokens=2_000,
+))
+
+register(ToolSpec(
+    name="todo_update",
+    label="Tick off checklist items",
+    description="Updates one checklist item as the work progresses.",
+    loader="core.tools.todo:todo_update",
+    category="general",
+    risk="internal",
+    runs_in="server",
+    prompt="todo_update — change one checklist item's status as you work (see todo_write).",
+    surfaces=frozenset({"chat", "skill"}),
+    timeout_s=5,
+    max_output_tokens=2_000,
+))
+
+register(ToolSpec(
+    name="todo_read",
+    label="Read the checklist",
+    description="Reads the current checklist.",
+    loader="core.tools.todo:todo_read",
+    category="general",
+    risk="internal",
+    runs_in="server",
+    prompt="todo_read — read the current checklist if you need to check what's left.",
+    surfaces=frozenset({"chat", "skill"}),
+    timeout_s=5,
+    max_output_tokens=2_000,
+))
