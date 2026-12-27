@@ -40,7 +40,7 @@ from shared_backend import llm, embeddings, load_attachment_text, space_file_nam
 import attachments
 import context_backend
 import tool_policy_backend
-from core.tools import registry, runner, web_fetch
+from core.tools import registry, runner, todo, web_fetch
 import db
 import request_context
 
@@ -743,7 +743,10 @@ def can_create_files(skill_id: Optional[str]) -> bool:
 def execute_skill(skill_id: str, user_input: str, thread_id: str = "",
                   history: Optional[list] = None, attached_files: Optional[list[dict]] = None,
                   message_attachments: Optional[list[dict]] = None,
-                  on_step: Optional[Callable[[dict], None]] = None) -> dict:
+                  on_step: Optional[Callable[[dict], None]] = None,
+                  todos: Optional[list] = None,
+                  on_todos: Optional[Callable[[list], None]] = None,
+                  on_retract: Optional[Callable[[], None]] = None) -> dict:
     """Runs a skill in isolation: loads its current PUBLISHED version
     (never a draft edit made after routing happened), binds only its
     permitted tools, runs a bounded tool loop, and logs the execution.
@@ -810,8 +813,16 @@ def execute_skill(skill_id: str, user_input: str, thread_id: str = "",
         bound_tools, held_tools = tool_policy_backend.auto_tools(
             [AVAILABLE_TOOLS[t] for t in tool_names if t in AVAILABLE_TOOLS and t in offered]
         )
-        held_tools = [t for t in held_tools if t in offered]
+        # The checklist never waits for approval (DFX-77), so it's never "held".
+        held_tools = [t for t in held_tools if t in offered and t not in todo.TOOL_NAMES]
+        # The checklist (DFX-77) comes with every skill, outside its tool list:
+        # applied in this loop, saved to the chat, shown live in the panel.
+        checklist = [AVAILABLE_TOOLS[n] for n in todo.TOOL_NAMES
+                     if n in AVAILABLE_TOOLS and n in offered and n not in {t.name for t in bound_tools}]
+        bound_tools = [*bound_tools, *checklist]
         tool_map = {t.name: t for t in bound_tools}
+        plan = list(todos or [])
+        plan_touched, plan_reminders = False, 0
 
         # A Space file the user names but didn't attach is pointed out, as in chat (DFX-120).
         mentioned = []
@@ -826,6 +837,8 @@ def execute_skill(skill_id: str, user_input: str, thread_id: str = "",
                 "\n\nYou have access to these specific uploaded files via "
                 f"retrieve_documents: {', '.join(knowledge_sources)}."
             )
+        if checklist:
+            system_text += "\n\n" + "\n".join(registry.get(n).prompt for n in todo.TOOL_NAMES if registry.get(n))
         if held_tools:
             system_text += (
                 "\n\nThese tools need the user's approval and can't be used here: "
@@ -857,14 +870,62 @@ def execute_skill(skill_id: str, user_input: str, thread_id: str = "",
 
         if bound_tools:
             llm_with_tools = llm.bind_tools(bound_tools)
-            for _ in range(MAX_SKILL_STEPS):
+            # Checklist-only steps and reminders don't use up the skill's step
+            # budget (DFX-77); a hard cap still bounds the loop.
+            real_steps, calls_made = 0, 0
+            while real_steps < MAX_SKILL_STEPS and calls_made < MAX_SKILL_STEPS * 3:
+                calls_made += 1
                 response = llm_with_tools.invoke(messages)
                 messages.append(response)
-                if not getattr(response, "tool_calls", None):
+                calls = getattr(response, "tool_calls", None) or []
+                if not calls:
+                    # Finishing with checklist items open (DFX-77): remind, at
+                    # most twice and never on the last step; the reminder is
+                    # only in this run's messages, and the early answer is
+                    # withdrawn from the screen.
+                    if (plan_touched and todo.open_items(plan) and plan_reminders < 2
+                            and real_steps < MAX_SKILL_STEPS - 1):
+                        plan_reminders += 1
+                        messages.pop()
+                        messages.append(HumanMessage(content=todo.reminder(plan)))
+                        if on_retract is not None:
+                            try:
+                                on_retract()
+                            except Exception:
+                                logging.getLogger(__name__).warning("Could not withdraw the early answer", exc_info=True)
+                        continue
                     break
+                if any(tc["name"] not in todo.TOOL_NAMES for tc in calls):
+                    real_steps += 1
                 for tool_call in response.tool_calls:
                     tool_fn = tool_map.get(tool_call["name"])
                     spec = registry.get(tool_call["name"]) or registry.fallback_spec(tool_call["name"])
+                    if tool_fn is not None and tool_call["name"] in todo.TOOL_NAMES:
+                        # The checklist: applied here, not run, and not a reasoning step.
+                        try:
+                            if tool_call["name"] == todo.WRITE:
+                                plan, changed = todo.apply_write(tool_call["args"]), True
+                            elif tool_call["name"] == todo.UPDATE:
+                                plan, changed = todo.apply_update(plan, tool_call["args"]), True
+                            else:
+                                changed = False
+                            result_text = todo.render(plan)
+                            status = "ok"
+                        except ValueError as e:
+                            changed, result_text, status = False, f"Error running {tool_call['name']}: {e}", "error"
+                        runner.record_run(spec, runner.ToolResult(content=result_text, status=status),
+                                          source="skill", decision="auto", policy="auto", thread_id=thread_id,
+                                          tool_call_id=tool_call.get("id", ""), args=tool_call.get("args"))
+                        if changed:
+                            plan_touched = True
+                            if on_todos is not None:
+                                try:
+                                    on_todos(plan)
+                                except Exception:
+                                    logging.getLogger(__name__).warning("Could not send the checklist", exc_info=True)
+                        messages.append(ToolMessage(content=result_text, tool_call_id=tool_call["id"],
+                                                    name=tool_call["name"]))
+                        continue
                     step_index += 1
                     if tool_fn is None:
                         result_text = f"Unauthorized tool requested: {tool_call['name']}"
@@ -910,7 +971,8 @@ def execute_skill(skill_id: str, user_input: str, thread_id: str = "",
             final_text = "The skill didn't produce a final answer — it may need more steps, or clearer input."
 
         _log_execution(skill_id, row["current_version"], thread_id, None, "", "success", "", started_at)
-        return {"content": final_text, "skill_name": row["name"], "success": True, "error": None}
+        return {"content": final_text, "skill_name": row["name"], "success": True, "error": None,
+                "todos": plan if plan_touched else None}
 
     except Exception as e:
         _log_execution(skill_id, row["current_version"], thread_id, None, "", "error", str(e), started_at)

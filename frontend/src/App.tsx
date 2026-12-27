@@ -13,11 +13,11 @@ import { KgViewerModal } from "./components/KgViewerModal";
 import { FileViewerDrawer } from "./components/FileViewerDrawer";
 import { ToolsDialog } from "./components/ToolsDialog";
 import SkillsWorkspace from "./components/skills/SkillsWorkspace";
-import { AgentPanel, EMPTY_ACTIVITY } from "./components/AgentPanel";
+import { AgentPanel, EMPTY_ACTIVITY, todoProgress } from "./components/AgentPanel";
 import { LiveSkillSteps, SkillStepsSummary, upsertStep } from "./components/SkillSteps";
 import type { Attachment, ComposerFile, DocumentItem, Message, PendingApproval, PendingQuestion, QuestionAnswer, ReasoningStep, ThreadActivity, ThreadSummary, ToolDecision } from "./types";
 import * as Dialog from "@radix-ui/react-dialog";
-import { ArrowUp, Menu, PanelRight, Sparkles } from "lucide-react";
+import { ArrowUp, ListChecks, Menu, PanelRight, Sparkles } from "lucide-react";
 
 const queryClient = new QueryClient();
 const NO_TEXT_WARNING = "No text could be read from this file, so answers can't use its contents.";
@@ -44,6 +44,8 @@ function AppInner() {
   // Which stream run is current: a finished run that is still receiving its
   // title (DFX-140) must not touch a newer run's busy state.
   const runRef = useRef(0);
+  // The plan changed during the current run: only then show "Step k of n" (DFX-77).
+  const [planLive, setPlanLive] = useState(false);
   const [status, setStatus] = useState<string | null>(null);
   const [selectedSkill, setSelectedSkill] = useState<string | null>(null);
   const [pendingApproval, setPendingApproval] = useState<PendingApproval | null>(null);
@@ -159,6 +161,7 @@ function AppInner() {
 
   async function runStream(gen: AsyncGenerator<any>, threadId: string) {
     const run = ++runRef.current;
+    setPlanLive(false);
     let answered = false; // "done" seen: later errors belong to no message (DFX-140)
     setBusy(true);
     setStreamingText("");
@@ -215,6 +218,14 @@ function AppInner() {
             setBusy(false);
             setSelectedSkill(null);
           }
+        } else if (evt.type === "todo_updated") {
+          // The checklist ticks off live in the activity panel (DFX-77).
+          if (openThreadRef.current === threadId) {
+            setActivity((a) => ({ ...a, todos: evt.todos }));
+            if (run === runRef.current) setPlanLive(true);
+          }
+        } else if (evt.type === "retract") {
+          if (run === runRef.current) setStreamingText("");
         } else if (evt.type === "title") {
           refreshThreads(); // the model-written title (DFX-140)
         } else if (evt.type === "error") {
@@ -765,6 +776,12 @@ function AppInner() {
                 {status && !paused && (
                   <div className="status-line" role="status">
                     {status === "Thinking..." ? "🤔" : status.startsWith("Running skill") ? <><Sparkles size={13} /> {status}</> : "🔎 " + status}
+                  </div>
+                )}
+                {/* Where the checklist is up to, while the work runs (DFX-77). */}
+                {busy && planLive && todoProgress(activity.todos) && (
+                  <div className="status-line todo-progress" role="status">
+                    <ListChecks size={13} /> {todoProgress(activity.todos)}
                   </div>
                 )}
                 {/* The running skill's tool steps, under "Running skill…" (DFX-121). */}

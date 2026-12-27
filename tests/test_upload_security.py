@@ -1752,7 +1752,10 @@ class SkillAttachmentTest(unittest.TestCase):
                 self.calls = 0
 
             def bind_tools(self, tools, **kw):
-                test.bound.append([t.name for t in tools])
+                # The checklist (DFX-77) comes with every skill: not part of its own tools.
+                names = [t.name for t in tools if not t.name.startswith("todo_")]
+                if names:
+                    test.bound.append(names)
                 outer = self
 
                 class Bound:
@@ -1981,7 +1984,7 @@ class ToolsApiTest(ApiTestBase):
 
     def test_tools_list_keeps_every_old_field_and_adds_the_new_ones(self):
         tools = self.client.get("/api/tools").json()
-        self.assertEqual([t["name"] for t in tools], ["web_search", "retrieve_documents", "analyze_data", "generate_file", "current_time", "web_fetch", "ask_user_question"])
+        self.assertEqual([t["name"] for t in tools], ["web_search", "retrieve_documents", "analyze_data", "generate_file", "current_time", "web_fetch", "ask_user_question", "todo_write", "todo_update", "todo_read"])
         for t in tools:
             self.assertTrue(self.OLD_FIELDS <= set(t), t)
             self.assertEqual((t["available"], t["unavailable_reason"], t["activation"]), (True, None, "always"))
@@ -2110,7 +2113,10 @@ class SkillContextAndFilesTest(unittest.TestCase):
             model_name = "fake"
 
             def bind_tools(self, tools, **kw):
-                test.bound.append([t.name for t in tools])
+                # The checklist (DFX-77) comes with every skill: not part of its own tools.
+                names = [t.name for t in tools if not t.name.startswith("todo_")]
+                if names:
+                    test.bound.append(names)
 
                 class Bound:
                     def invoke(self, messages):
@@ -2240,6 +2246,91 @@ class SkillContextAndFilesTest(unittest.TestCase):
         self.assertIn("need the user's approval", system)
         self.assertIn("generate_file", system)
         self.assertEqual(os.listdir(GENERATED_DIR), [])
+
+    # ---- the checklist in skills (DFX-77) ----
+
+    PLAN = [{"id": "1", "title": "Find the data"}, {"id": "2", "title": "Compare"}, {"id": "3", "title": "Write it up"}]
+
+    def plan_call(self, name, args, cid):
+        from langchain_core.messages import AIMessage
+        return AIMessage(content="", tool_calls=[{"name": name, "id": cid, "args": args}])
+
+    def test_every_skill_gets_the_checklist_and_it_reaches_the_chat(self):
+        from langchain_core.messages import AIMessage
+        sent_lists = []
+        self.script = [
+            self.plan_call("todo_write", {"items": self.PLAN}, "t1"),
+            self.plan_call("todo_update", {"id": "1", "status": "done"}, "t2"),
+            self.plan_call("todo_update", {"id": "2", "status": "done"}, "t3"),
+            self.plan_call("todo_update", {"id": "3", "status": "done"}, "t4"),
+            AIMessage(content="Here's the write-up."),
+        ]
+        steps = []
+        out = skills.execute_skill("content-writing", "research, compare and write it up", "t-plan",
+                                   on_todos=lambda todos: sent_lists.append([t["status"] for t in todos]),
+                                   on_step=steps.append)
+        self.assertEqual(out["content"], "Here's the write-up.")
+        self.assertEqual([t["status"] for t in out["todos"]], ["done"] * 3)
+        self.assertEqual(sent_lists[0], ["pending"] * 3)               # streamed live, every change
+        self.assertEqual(len(sent_lists), 4)
+        self.assertEqual(steps, [])                                    # not shown as tool steps
+        self.assertIn("todo_write — when a request has 3 or more distinct steps", self.sent[0][0].content)
+
+    def test_a_skill_finishing_with_open_items_is_reminded_twice_at_most(self):
+        from langchain_core.messages import AIMessage, HumanMessage
+        self.script = [self.plan_call("todo_write", {"items": self.PLAN}, "t1"),
+                       AIMessage(content="stop 1"), AIMessage(content="stop 2"), AIMessage(content="stop 3")]
+        out = skills.execute_skill("content-writing", "research, compare and write it up", "t-plan")
+        self.assertEqual(out["content"], "stop 3")
+        reminders = [m for m in self.sent[-1] if isinstance(m, HumanMessage) and "checklist still has open" in m.content]
+        self.assertEqual(len(reminders), 2)
+
+    def test_checklist_steps_dont_use_up_the_skill_budget_and_the_last_step_gets_no_reminder(self):
+        from langchain_core.messages import AIMessage, HumanMessage
+        plan = [{"id": str(i), "title": f"Step {i}"} for i in range(1, 7)]
+        script = [self.plan_call("todo_write", {"items": plan}, "t0")]
+        for i in range(1, 7):     # 6 updates, one per model call: checklist-only steps
+            script.append(self.plan_call("todo_update", {"id": str(i), "status": "done"}, f"u{i}"))
+        script.append(AIMessage(content="All six steps done."))
+        self.script = script
+        retracts = []
+        out = skills.execute_skill("content-writing", "do six things", "t-budget", on_retract=lambda: retracts.append(1))
+        self.assertEqual(out["content"], "All six steps done.")         # not the FINAL_ANSWER_PROMPT path
+        self.assertEqual(retracts, [])
+        self.assertFalse(any(isinstance(m, HumanMessage) and "You have used all the tool calls" in str(m.content)
+                             for m in self.sent[-1]))
+
+    def test_a_skill_reminder_withdraws_the_early_answer(self):
+        from langchain_core.messages import AIMessage
+        self.script = [self.plan_call("todo_write", {"items": self.PLAN}, "t1"), AIMessage(content="early"),
+                       self.plan_call("todo_update", {"id": "1", "status": "done"}, "a"),
+                       self.plan_call("todo_update", {"id": "2", "status": "done"}, "b"),
+                       self.plan_call("todo_update", {"id": "3", "status": "done"}, "c"), AIMessage(content="final")]
+        retracts = []
+        out = skills.execute_skill("content-writing", "plan it", "t-r", on_retract=lambda: retracts.append(1))
+        self.assertEqual((out["content"], retracts), ("final", [1]))
+        self.assertFalse(any(getattr(m, "content", None) == "early" for m in self.sent[-1]))
+
+    def test_a_skill_that_doesnt_plan_returns_no_checklist(self):
+        out = skills.execute_skill("content-writing", "write a haiku", "t-plan")
+        self.assertIsNone(out["todos"])
+
+    def test_the_skill_node_saves_the_checklist_to_the_chat(self):
+        from langchain_core.messages import HumanMessage
+        todos = [{"id": "1", "title": "Write", "status": "done", "note": ""}]
+        with mock.patch.object(graph_backend.skills_backend, "execute_skill",
+                               return_value={"content": "done", "skill_name": "Content Writing", "todos": todos}) as run:
+            update = graph_backend.skill_execution_node(
+                {"messages": [HumanMessage(content="go")], "active_skill_id": "content-writing", "todos": [],
+                 "active_skill_trigger": "intent"}, {"configurable": {"thread_id": "t"}})
+        self.assertEqual((update["todos"], update["todos_touched"]), (todos, True))
+        self.assertIs(run.call_args.kwargs["on_todos"], graph_backend._send_todos)
+        with mock.patch.object(graph_backend.skills_backend, "execute_skill",
+                               return_value={"content": "done", "skill_name": "Content Writing", "todos": None}):
+            update = graph_backend.skill_execution_node(
+                {"messages": [HumanMessage(content="go")], "active_skill_id": "content-writing",
+                 "active_skill_trigger": "intent"}, {"configurable": {"thread_id": "t"}})
+        self.assertNotIn("todos", update)                             # an old list stays as it was
 
     def test_skills_without_the_permission_cant_create_files(self):
         import tool_policy_backend
@@ -2844,7 +2935,7 @@ class PlatformSkillUpgradeTest(unittest.TestCase):
             model_name = "fake"
 
             def bind_tools(self, tools, **kw):
-                bound.append(sorted(t.name for t in tools))
+                bound.append(sorted(t.name for t in tools if not t.name.startswith("todo_")))
 
                 class Bound:
                     def invoke(self, messages):
@@ -2963,3 +3054,63 @@ class AskUserApiTest(ApiTestBase):
             ("user", "Slides"),
             ("assistant", "Here is the deck."),
         ])
+
+
+class TodoApiTest(ApiTestBase):
+    """DFX-77: the checklist reaches the page live and after a reload."""
+
+    TODOS = [{"id": "1", "title": "Collect numbers", "status": "done", "note": ""},
+             {"id": "2", "title": "Draft summary", "status": "in_progress", "note": ""}]
+
+    def new_chat(self):
+        import uuid
+        tid = f"todo-{uuid.uuid4().hex[:8]}"
+        with mock.patch.object(api, "_stream_graph_events", lambda graph_input, t: iter(())):
+            self.assertEqual(self.client.post("/api/chat/stream", json={"thread_id": tid, "message": "hi"}).status_code, 200)
+        return tid
+
+    def test_activity_returns_the_checklist(self):
+        from langchain_core.messages import HumanMessage
+        tid = self.new_chat()
+        self.assertEqual(self.client.get(f"/api/threads/{tid}/activity").json()["todos"], [])
+        api.chatbot.update_state({"configurable": {"thread_id": tid}},
+                                 {"messages": [HumanMessage(content="plan")], "todos": self.TODOS})
+        self.assertEqual(self.client.get(f"/api/threads/{tid}/activity").json()["todos"], self.TODOS)
+
+    def test_retract_drops_the_early_text_from_done(self):
+        import json as _json
+        tid = self.new_chat()
+        from langchain_core.messages import AIMessageChunk
+        stream = iter([("messages", (AIMessageChunk(content="early answer"), {"langgraph_node": "chat_node"})),
+                       ("custom", {"kind": api.RETRACT_EVENT_KIND}),
+                       ("messages", (AIMessageChunk(content="final answer"), {"langgraph_node": "chat_node"}))])
+        with mock.patch.object(api.chatbot, "stream", return_value=stream), \
+                mock.patch.object(api, "maybe_generate_title", return_value=None):
+            events = [_json.loads(c[len("data: "):]) for c in "".join(api._stream_graph_events({"messages": []}, tid))
+                      .split("\n\n") if c.startswith("data: ")]
+        self.assertIn({"type": "retract"}, events)
+        done = [e for e in events if e["type"] == "done"][0]
+        self.assertEqual(done["full_text"], "final answer")
+
+    def test_checklist_calls_make_no_tool_call_events(self):
+        import json as _json
+        from langchain_core.messages import AIMessageChunk
+        tid = self.new_chat()
+        stream = iter([("messages", (AIMessageChunk(content="", tool_calls=[
+                            {"name": "todo_write", "args": {}, "id": "w"}, {"name": "web_search", "args": {}, "id": "s"}]),
+                            {"langgraph_node": "chat_node"}))])
+        with mock.patch.object(api.chatbot, "stream", return_value=stream), \
+                mock.patch.object(api, "maybe_generate_title", return_value=None):
+            events = [_json.loads(c[len("data: "):]) for c in "".join(api._stream_graph_events({"messages": []}, tid))
+                      .split("\n\n") if c.startswith("data: ")]
+        self.assertEqual([e["tool_name"] for e in events if e["type"] == "tool_call"], ["web_search"])
+
+    def test_the_stream_sends_todo_updated(self):
+        import json as _json
+        tid = self.new_chat()
+        stream = iter([("custom", {"kind": api.TODO_EVENT_KIND, "todos": self.TODOS})])
+        with mock.patch.object(api.chatbot, "stream", return_value=stream), \
+                mock.patch.object(api, "maybe_generate_title", return_value=None):
+            events = [_json.loads(c[len("data: "):]) for c in "".join(api._stream_graph_events({"messages": []}, tid))
+                      .split("\n\n") if c.startswith("data: ")]
+        self.assertIn({"type": "todo_updated", "todos": self.TODOS}, events)

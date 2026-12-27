@@ -35,7 +35,8 @@ load_env_file()
 
 from langgraph_backend import (chatbot, delete_thread, ensure_search_indexed, ensure_threads_backfilled,
                                index_thread_for_search, maybe_generate_title, retrieve_all_threads, thread_title,
-                               SKILL_STEP_KIND, tool_status_for_thread)
+                               SKILL_STEP_KIND, TODO_EVENT_KIND, RETRACT_EVENT_KIND, tool_status_for_thread)
+from core.tools.todo import TOOL_NAMES as CHECKLIST_TOOLS
 from core.tools import ask_user
 from core.tools import audit as tool_audit
 from core import titles
@@ -178,12 +179,22 @@ def _stream_graph_events(graph_input, thread_id: str):
                 # tool_call event: those are chat-turn tools only.
                 if isinstance(payload, dict) and payload.get("kind") == SKILL_STEP_KIND:
                     yield _sse("reasoning_step", **{k: v for k, v in payload.items() if k != "kind"})
+                elif isinstance(payload, dict) and payload.get("kind") == TODO_EVENT_KIND:
+                    yield _sse("todo_updated", todos=payload.get("todos") or [])  # DFX-77
+                elif isinstance(payload, dict) and payload.get("kind") == RETRACT_EVENT_KIND:
+                    # The model was sent back to finish its checklist: drop the
+                    # early answer text (DFX-77).
+                    accumulated, buffer, in_think, got_text = "", "", False, False
+                    yield _sse("retract")
+                    yield _sse("status", text="Finishing the remaining steps…")
                 continue
             chunk, metadata = payload
             node = metadata.get("langgraph_node")
 
             if node == "tools":
                 tool_name = getattr(chunk, "name", None) or ""
+                if tool_name in CHECKLIST_TOOLS:
+                    continue  # shown as the Plan, not as tool use (DFX-77)
                 yield _sse("tool_call", tool_name=tool_name)
                 yield _sse("status", text=f"Using {tool_name or 'tool'}…")
                 continue
@@ -191,6 +202,8 @@ def _stream_graph_events(graph_input, thread_id: str):
             # Emit tool_call events from AIMessage tool_calls before execution
             if node == "chat_node":
                 for tc in getattr(chunk, "tool_calls", None) or []:
+                    if tc.get("name") in CHECKLIST_TOOLS:
+                        continue
                     yield _sse("tool_call", tool_name=tc.get("name", ""), tool_args=tc.get("args", {}))
 
             # Agent Skills: the skill_execution node's single final message
@@ -562,6 +575,8 @@ def threads_activity(thread_id: str):
         "tools": tools,
         "input_files": input_files,
         "output_files": output_files,
+        # The assistant's checklist (DFX-77), so it survives reloads and chat switches.
+        "todos": (state.values.get("todos") if state.values else None) or [],
     }
 
 
