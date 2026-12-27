@@ -21,6 +21,7 @@ import db
 import attachments
 from core.tools import registry, runner, web_fetch
 from core.settings import get_settings
+from core import titles
 from core.tools.registry import ToolContext
 
 # Chat's tools come from the tool registry (core/tools/specs.py, DFX-75).
@@ -508,56 +509,109 @@ chatbot = graph.compile(checkpointer=checkpointer)
 
 
 # ========== Title generation ==========
+# DFX-140: a specific title right after the first answer, written by a small
+# model from the first message and the answer (core/titles.py). Failures are
+# logged and fall back to a tidy title made from the first message.
+
+def _text_of(message) -> str:
+    content = getattr(message, "content", "")
+    if isinstance(content, list):
+        content = " ".join(b.get("text", "") if isinstance(b, dict) else str(b) for b in content)
+    return (content or "").strip()
+
+
+def _first_user_text(message) -> str:
+    """The first message's text, or its attached file names when it has no text."""
+    text = _text_of(message)
+    if text:
+        return text
+    names = [a.get("filename", "") for a in attachments.attachments_of(message)]
+    return ("Attached: " + ", ".join(n for n in names if n)) if any(names) else ""
+
+
+def _first_turn(messages) -> tuple:
+    """(first user message, first answer to it) — the answer is the first
+    AIMessage with text after it; None when there is none yet."""
+    for i, m in enumerate(messages):
+        if isinstance(m, HumanMessage):
+            answer = next((_text_of(a) for a in messages[i + 1:] if isinstance(a, AIMessage) and _text_of(a)), None)
+            return m, answer
+    return None, None
+
 
 def _fallback_title(messages) -> Optional[str]:
-    for m in messages:
-        if isinstance(m, HumanMessage) and m.content:
-            text = m.content.strip()
-            return (text[:40] + "…") if len(text) > 40 else text
-    return None
+    first, _answer = _first_turn(messages)
+    return titles.fallback_title(_first_user_text(first)) if first is not None else None
 
 
-def _generate_title_via_llm(human_messages) -> str:
-    combined = " | ".join(m.content for m in human_messages[:3] if m.content)
-    prompt = [
-        SystemMessage(content=(
-            "Summarize the topic of this conversation as a short title, "
-            "3 to 6 words, no punctuation, no quotes. Reply with only the title."
-        )),
-        HumanMessage(content=combined),
-    ]
-    result = title_llm.invoke(prompt)
-    title = result.content.strip().strip('"').strip("'")
-    return title[:60] if title else _fallback_title(human_messages)
+def _generate_title_via_llm(first_user: str, first_answer: str) -> Optional[str]:
+    """The model's title, or None (logged) when the call fails or the reply
+    isn't usable."""
+    log = logging.getLogger(__name__)
+    try:
+        result = title_llm.invoke(titles.title_messages(first_user, first_answer))
+    except Exception as e:
+        log.warning("Title model failed (%s: %s); using a title from the first message.",
+                    type(e).__name__, str(e)[:200])
+        return None
+    title = titles.clean_title(_text_of(result))
+    if title is None:
+        log.warning("Title model returned an unusable title %r; using a title from the first message.",
+                    _text_of(result)[:80])
+    return title
+
+
+def thread_title(thread_id: str) -> Optional[str]:
+    """The chat's model-written title, if it has one (never calls a model)."""
+    return threads_backend.model_title(thread_id)
+
+
+_title_locks: dict = {}
+_title_locks_guard = threading.Lock()
+TITLE_WAIT_S = 30.0
+
+
+def _title_lock(thread_id: str) -> threading.Lock:
+    with _title_locks_guard:
+        return _title_locks.setdefault(thread_id, threading.Lock())
 
 
 def maybe_generate_title(thread_id: str, force: bool = False) -> Optional[str]:
-    config = {'configurable': {'thread_id': thread_id}}
-    state = chatbot.get_state(config)
-    values = state.values
+    """The chat's title, written once: after the first answer (or, with
+    `force`, from the first message alone). None while there is nothing to
+    name yet.
+
+    The title is kept only in the threads table, never in the graph state:
+    a later turn may be running or paused on an approval by the time the
+    title model answers, and writing to its checkpoint would wipe that
+    pause or lose the title (DFX-140). One title call per chat at a time:
+    a second caller waits and gets the first one's title."""
+    existing = threads_backend.model_title(thread_id)
+    if existing:
+        return existing
+    values = chatbot.get_state({'configurable': {'thread_id': thread_id}}).values
     if not values:
         return None
-
-    if values.get('thread_title'):
-        return values['thread_title']
-
-    messages = values.get('messages', [])
-    human_messages = [m for m in messages if isinstance(m, HumanMessage)]
-    if not human_messages:
+    first, answer = _first_turn(values.get('messages', []))
+    if first is None:
+        return None
+    if answer is None and not force:
         return None
 
-    if len(human_messages) < 2 and not force:
-        return None
-
+    lock = _title_lock(thread_id)
+    if not lock.acquire(timeout=TITLE_WAIT_S):
+        return threads_backend.model_title(thread_id)
     try:
-        title = _generate_title_via_llm(human_messages)
-    except Exception:
-        title = _fallback_title(messages)
-
-    if title:
-        chatbot.update_state(config, {"thread_title": title})
-        threads_backend.set_title(thread_id, title)
-    return title
+        existing = threads_backend.model_title(thread_id)  # written while we waited
+        if existing:
+            return existing
+        first_text = _first_user_text(first)
+        title = _generate_title_via_llm(first_text, answer or "") or titles.fallback_title(first_text)
+        if title:
+            threads_backend.set_title(thread_id, title, source="model")
+        return title
+    finally:
+        lock.release()
 
 
 def _backfill_threads() -> None:

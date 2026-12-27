@@ -159,6 +159,8 @@ export type ChatEvent =
   | ({ type: "reasoning_step"; skill_id: string } & ReasoningStep)
   | { type: "interrupt"; tool_calls: PendingToolCall[]; tool_name: string; tool_args: Record<string, any> }
   | { type: "done"; full_text: string; title: string | null }
+  // A new chat's model-written title, sent after "done" (DFX-140).
+  | { type: "title"; title: string }
   | { type: "error"; message: string };
 
 export type KgBuildEvent =

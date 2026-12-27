@@ -34,9 +34,10 @@ from core.settings import load_env_file
 load_env_file()
 
 from langgraph_backend import (chatbot, delete_thread, ensure_search_indexed, ensure_threads_backfilled,
-                               index_thread_for_search, maybe_generate_title, retrieve_all_threads,
+                               index_thread_for_search, maybe_generate_title, retrieve_all_threads, thread_title,
                                SKILL_STEP_KIND, tool_status_for_thread)
 from core.tools import audit as tool_audit
+from core import titles
 from documents_backend import (
     audit_stored_paths,
     clear_all_documents,
@@ -248,8 +249,22 @@ def _stream_graph_events(graph_input, thread_id: str):
             yield _sse("token", text=fallback)
             accumulated = fallback
 
-        title = maybe_generate_title(thread_id)
-        yield _sse("done", full_text=accumulated, title=title)
+        # The answer is complete: say so at once. A new chat's title (DFX-140)
+        # takes a model call, so it follows as its own event; the sidebar
+        # refreshes on "done" and again on "title" (DFX-139).
+        existing = thread_title(thread_id)
+        yield _sse("done", full_text=accumulated, title=existing)
+        if not existing:
+            # After "done" nothing may turn into an error message under a
+            # finished answer: a failed title is logged and the chat keeps its
+            # first-message title (DFX-140).
+            try:
+                title = maybe_generate_title(thread_id)
+            except Exception:
+                logging.getLogger(__name__).exception("Could not title chat %s", thread_id)
+                title = None
+            if title:
+                yield _sse("title", title=title)
 
     except Exception as e:
         yield _sse("error", message=str(e))
@@ -302,7 +317,8 @@ def chat_stream(body: ChatMessageIn):
     # A chat id another user already has is refused (DFX-15).
     ensure_threads_backfilled()
     hint = body.message.strip() or (files[0]["filename"] if files else "")
-    if not threads_backend.touch(body.thread_id, (hint[:40] + "…") if len(hint) > 40 else hint):
+    # Until the model's title arrives (DFX-140), a tidy one from the first message.
+    if not threads_backend.touch(body.thread_id, titles.fallback_title(hint)):
         raise HTTPException(404, "Conversation not found.")
     set_source_thread([f["filename"] for f in files], body.thread_id)
     graph_input = {"messages": [HumanMessage(content=body.message, additional_kwargs=kwargs)]}

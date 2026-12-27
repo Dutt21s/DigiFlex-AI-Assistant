@@ -40,6 +40,9 @@ function AppInner() {
   // The running skill's tool steps (DFX-121); moved onto the answer when it's done.
   const [liveSteps, setLiveSteps] = useState<ReasoningStep[]>([]);
   const liveStepsRef = useRef<ReasoningStep[]>([]);
+  // Which stream run is current: a finished run that is still receiving its
+  // title (DFX-140) must not touch a newer run's busy state.
+  const runRef = useRef(0);
   const [status, setStatus] = useState<string | null>(null);
   const [selectedSkill, setSelectedSkill] = useState<string | null>(null);
   const [pendingApproval, setPendingApproval] = useState<PendingApproval | null>(null);
@@ -151,6 +154,8 @@ function AppInner() {
   }
 
   async function runStream(gen: AsyncGenerator<any>, threadId: string) {
+    const run = ++runRef.current;
+    let answered = false; // "done" seen: later errors belong to no message (DFX-140)
     setBusy(true);
     setStreamingText("");
     liveStepsRef.current = [];
@@ -186,13 +191,27 @@ function AppInner() {
           setPendingApproval({ tool_calls: evt.tool_calls });
           refreshActivity(threadId);
           setStatus(null);
+          refreshThreads(); // a new chat is listed even while it waits for approval (DFX-139)
         } else if (evt.type === "done") {
           const steps = takeSteps();
           setMessages((m) => [...m, { role: "assistant", content: evt.full_text, ...steps }]);
           setStreamingText("");
           setStatus(null);
-          if (evt.title) refreshThreads();
+          // The answer is complete: list the chat now (DFX-139) and free the
+          // composer; a new chat's title may still follow as a "title" event.
+          answered = true;
+          refreshThreads();
+          if (run === runRef.current) {
+            setBusy(false);
+            setSelectedSkill(null);
+          }
+        } else if (evt.type === "title") {
+          refreshThreads(); // the model-written title (DFX-140)
         } else if (evt.type === "error") {
+          refreshThreads();
+          // After "done" (only the title was still coming) or once a newer run
+          // started, an error is not this chat's answer: don't show it.
+          if (answered || run !== runRef.current) continue;
           const steps = takeSteps();
           setMessages((m) => [...m, { role: "assistant", content: `⚠️ Something went wrong: ${evt.message}`, ...steps }]);
           setStreamingText("");
@@ -200,13 +219,16 @@ function AppInner() {
         }
       }
     } catch (error) {
+      if (answered || run !== runRef.current) return; // the stream dropped while only the title was pending
       const steps = takeSteps();
       setMessages((m) => [...m, { role: "assistant", content: error instanceof Error ? error.message : "The request failed. Please try again.", ...steps }]);
       setStatus(null);
       setStreamingText("");
     } finally {
-      setBusy(false);
-      setSelectedSkill(null);
+      if (run === runRef.current) {
+        setBusy(false);
+        setSelectedSkill(null);
+      }
       refreshActivity(threadId);
     }
   }

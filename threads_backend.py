@@ -75,14 +75,31 @@ def touch(thread_id: str, title_hint: Optional[str] = None, when: Optional[str] 
     return True
 
 
-def set_title(thread_id: str, title: str) -> None:
+def set_title(thread_id: str, title: str, source: Optional[str] = "model") -> None:
+    """Set the current user's chat title; `source` 'model' marks it as the
+    model-written title (DFX-140), which is then never replaced."""
     if not thread_id or not title:
         return
     with _lock:
         conn = db.connect()
-        conn.execute(f"UPDATE threads SET title = ? WHERE thread_id = ? AND {OWNER}", (title, thread_id, *_owner()))
+        conn.execute(f"UPDATE threads SET title = ?, title_source = ? WHERE thread_id = ? AND {OWNER}",
+                     (title, source, thread_id, *_owner()))
         conn.commit()
         conn.close()
+
+
+def model_title(thread_id: str) -> Optional[str]:
+    """The current user's chat title if the title model wrote it (DFX-140),
+    else None."""
+    if not thread_id:
+        return None
+    conn = db.connect()
+    try:
+        row = conn.execute(f"SELECT title FROM threads WHERE thread_id = ? AND title_source = 'model' AND {OWNER}",
+                           (thread_id, *_owner())).fetchone()
+    finally:
+        conn.close()
+    return row[0] if row else None
 
 
 def delete(thread_id: str) -> None:

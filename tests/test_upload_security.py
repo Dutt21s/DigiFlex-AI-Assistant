@@ -970,15 +970,15 @@ class ThreadsListTest(ApiTestBase):
     def test_new_chats_appear_and_active_ones_rise(self):
         self.send("t1", "first chat about budgets")
         self.send("t2", "second chat")
-        self.assertEqual(self.titles(), ["second chat", "first chat about budgets"])
+        self.assertEqual(self.titles(), ["Second chat", "First chat about budgets"])  # DFX-140: tidy fallback
         self.send("t1", "a follow-up")  # activity moves it up; its title stays
-        self.assertEqual(self.titles(), ["first chat about budgets", "second chat"])
+        self.assertEqual(self.titles(), ["First chat about budgets", "Second chat"])
 
     def test_long_messages_and_file_only_messages_get_short_titles(self):
         self.send("t1", "x" * 80)
         fid = self.upload("claim.txt").json()["file_id"]
         self.send("t2", "", [{"file_id": fid}])
-        self.assertEqual(self.titles(), ["claim.txt", "x" * 40 + "…"])
+        self.assertEqual(self.titles(), ["claim.txt", "x" * 60 + "…"])  # DFX-140: file names kept, max 60
 
     def test_generated_title_replaces_the_first_message(self):
         self.send("t1", "hello there")
@@ -991,7 +991,7 @@ class ThreadsListTest(ApiTestBase):
         self.send("t1", "keep")
         self.send("t2", "remove me")
         self.assertEqual(self.client.delete("/api/threads/t2").status_code, 200)
-        self.assertEqual(self.titles(), ["keep"])
+        self.assertEqual(self.titles(), ["Keep"])
 
     def test_order_and_titles_survive_a_restart(self):
         self.send("t1", "older")
@@ -1001,7 +1001,7 @@ class ThreadsListTest(ApiTestBase):
         spec = importlib.util.spec_from_file_location("threads_backend_restarted", os.path.join(ROOT, "threads_backend.py"))
         fresh = importlib.util.module_from_spec(spec)
         spec.loader.exec_module(fresh)
-        self.assertEqual([t["title"] for t in fresh.list_threads()], ["newer", "older"])
+        self.assertEqual([t["title"] for t in fresh.list_threads()], ["Newer", "Older"])
 
     def test_chats_from_before_the_table_are_copied_in_once(self):
         import sqlite3
@@ -1013,11 +1013,11 @@ class ThreadsListTest(ApiTestBase):
         cfg = {"configurable": {"thread_id": "old-thread"}}
         api.chatbot.update_state(cfg, {"messages": [HumanMessage(content="an old question from last week")]})
         with mock.patch.object(api, "retrieve_all_threads", wraps=api.retrieve_all_threads):
-            self.assertIn("an old question from last week", self.titles())
+            self.assertIn("An old question from last week", self.titles())
         self.assertTrue(self.tb.is_backfilled())
         import langgraph_backend
         with mock.patch.object(langgraph_backend.checkpointer, "list", side_effect=AssertionError("scanned again")):
-            self.assertIn("an old question from last week", self.titles())  # no second scan
+            self.assertIn("An old question from last week", self.titles())  # no second scan
 
     def test_list_is_fast_with_1000_chats(self):
         import time
@@ -1137,6 +1137,46 @@ class ChatSearchTest(ApiTestBase):
                 mock.patch.object(api, "maybe_generate_title", return_value=None):
             list(api._stream_graph_events({"messages": []}, tid))
         self.assertEqual([r["thread_id"] for r in self.search("zebras")["results"]], [tid])
+
+    def stream_events(self, tid):
+        import json as _json
+        return [_json.loads(chunk[len("data: "):]) for chunk in
+                "".join(api._stream_graph_events({"messages": []}, tid)).split("\n\n") if chunk.startswith("data: ")]
+
+    def test_a_new_chat_gets_done_at_once_then_its_title(self):
+        """DFX-140/139: the answer completes first; the title follows as its
+        own event, written by the title model from the first turn."""
+        from langchain_core.messages import AIMessage
+        tid = self.say("titled", "WHAT THIS IMAGE ALL ABOUT", "A cat sleeping on a red sofa.", index=False)
+        self.assertEqual(api.threads_backend.list_threads()[0]["title"], "What this image all about")  # tidy hint
+        fake = mock.Mock()
+        fake.invoke.return_value = AIMessage(content="Cat napping on a red sofa")
+        with mock.patch.object(api.chatbot, "stream", return_value=iter([])), \
+                mock.patch.dict(api.maybe_generate_title.__globals__, {"title_llm": fake}):
+            events = self.stream_events(tid)
+        kinds = [e["type"] for e in events]
+        self.assertEqual(kinds[-2:], ["done", "title"])
+        self.assertIsNone(events[-2]["title"])
+        self.assertEqual(events[-1]["title"], "Cat napping on a red sofa")
+        self.assertEqual(api.threads_backend.list_threads()[0]["title"], "Cat napping on a red sofa")
+        # The next turn: the title exists, so no model call and no title event.
+        fake.reset_mock()
+        with mock.patch.object(api.chatbot, "stream", return_value=iter([])), \
+                mock.patch.dict(api.maybe_generate_title.__globals__, {"title_llm": fake}):
+            events = self.stream_events(tid)
+        self.assertEqual(events[-1]["type"], "done")
+        self.assertEqual(events[-1]["title"], "Cat napping on a red sofa")
+        fake.invoke.assert_not_called()
+
+    def test_a_title_failure_after_done_is_logged_not_streamed(self):
+        tid = self.say("late-fail", "hello there", "Hi!", index=False)
+        with mock.patch.object(api.chatbot, "stream", return_value=iter([])), \
+                mock.patch.object(api, "maybe_generate_title", side_effect=RuntimeError("db locked")), \
+                self.assertLogs("api", level="ERROR") as logs:
+            events = self.stream_events(tid)
+        self.assertEqual(events[-1]["type"], "done")
+        self.assertNotIn("error", [e["type"] for e in events])
+        self.assertIn("Could not title chat", "\n".join(logs.output))
 
     def test_the_index_updates_even_when_a_turn_fails(self):
         from langchain_core.messages import HumanMessage
@@ -2131,7 +2171,7 @@ class MigrationTest(unittest.TestCase):
 
     def test_fresh_database_has_owner_columns_and_indexes_everywhere(self):
         path = os.path.join(self.root, "fresh.db")
-        self.assertEqual(db.migrate(path), [1, 2, 3, 4, 5, 6, 7])
+        self.assertEqual(db.migrate(path), [1, 2, 3, 4, 5, 6, 7, 8])
         conn = sqlite3.connect(path)
         tables = {r[0] for r in conn.execute("SELECT name FROM sqlite_master WHERE type='table'")} - self.SYSTEM_TABLES
         self.assertGreaterEqual(tables, {"documents", "threads", "tool_policies", "tool_approval_decisions", "skills",
@@ -2165,7 +2205,7 @@ class MigrationTest(unittest.TestCase):
         conn.commit()
         conn.close()
 
-        self.assertEqual(db.migrate(path), [1, 2, 3, 4, 5, 6, 7])
+        self.assertEqual(db.migrate(path), [1, 2, 3, 4, 5, 6, 7, 8])
         conn = sqlite3.connect(path)
         (row,) = conn.execute("SELECT workspace_id, user_id, filename, file_path, rag_chunks, size FROM documents").fetchall()
         new_path = os.path.join("data", "default", "default", "uploads", "a" * 32 + ".txt")
@@ -2178,6 +2218,24 @@ class MigrationTest(unittest.TestCase):
         self.assertEqual(conn.execute("SELECT user_id FROM tool_approval_decisions").fetchall(), [("default",)])
         self.assertTrue(any(n.endswith(".before-v2") for n in os.listdir("data/backups")))
 
+    def test_v8_adds_title_source_and_keeps_every_title(self):
+        """DFX-140: chats keep their titles; none is marked model-written yet."""
+        path = os.path.join(self.root, "v7.db")
+        with mock.patch.object(db, "MIGRATIONS", [m for m in db.MIGRATIONS if m[0] < 8]):
+            db.migrate(path)
+        conn = sqlite3.connect(path)
+        conn.execute("INSERT INTO threads (thread_id, title, created_at, updated_at) VALUES "
+                     "('a', 'old title', '2026-01-01', '2026-01-01')")
+        conn.commit()
+        conn.close()
+        db._migrated.discard(db._resolve(path))                      # a later start with the new code
+        self.assertEqual(db.migrate(path), [8])
+        db._migrated.discard(db._resolve(path))
+        self.assertEqual(db.migrate(path), [])                       # idempotent
+        conn = sqlite3.connect(path)
+        self.assertEqual(conn.execute("SELECT title, title_source FROM threads").fetchall(), [("old title", None)])
+        conn.close()
+
     def test_a_failed_step_changes_nothing(self):
         path = os.path.join(self.root, "broken.db")
         def boom(conn):
@@ -2188,7 +2246,7 @@ class MigrationTest(unittest.TestCase):
                 db.migrate(path)
         conn = sqlite3.connect(path)
         self.assertNotIn("half_done", {r[0] for r in conn.execute("SELECT name FROM sqlite_master")})
-        self.assertEqual([r[0] for r in conn.execute("SELECT version FROM schema_migrations ORDER BY 1")], [1, 2, 3, 4, 5, 6, 7])
+        self.assertEqual([r[0] for r in conn.execute("SELECT version FROM schema_migrations ORDER BY 1")], [1, 2, 3, 4, 5, 6, 7, 8])
 
 
 class TwoUsersTest(ApiTestBase):
@@ -2250,7 +2308,7 @@ class TwoUsersTest(ApiTestBase):
 
     def test_chats_are_per_user(self):
         self.assertEqual(self.chat(self.ALICE, "alice-1", "alice's question").status_code, 200)
-        self.assertEqual([t["title"] for t in self.client.get("/api/threads", headers=self.ALICE).json()], ["alice's question"])
+        self.assertEqual([t["title"] for t in self.client.get("/api/threads", headers=self.ALICE).json()], ["Alice's question"])
         self.assertEqual(self.client.get("/api/threads", headers=self.BOB).json(), [])
         for method, url in (("get", "/api/threads/alice-1/messages"), ("get", "/api/threads/alice-1/activity"),
                             ("get", "/api/threads/alice-1/approval"), ("post", "/api/threads/alice-1/finalize-title"),
