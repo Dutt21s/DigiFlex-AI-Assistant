@@ -1411,6 +1411,41 @@ class SkillRoutingTest(unittest.TestCase):
         with mock.patch.object(skills, "_get_skill_row", return_value=None):   # not visible to this user
             self.assertFalse(skills.can_create_files("content-writing"))
 
+    # ---- requests that need the user's choice (DFX-78) ----
+
+    def choice_pick(self, skill_id, follow_up=False):
+        return skill_routing.Choice(intent="write a meeting report", follow_up=follow_up, small_talk=False,
+                                    skill_id=skill_id, needs_choice=True, reason="meeting report")
+
+    def test_a_request_needing_the_users_choice_goes_to_chat_which_can_ask(self):
+        self.choice = self.choice_pick("meeting-summarization")
+        r = self.route("Write a report for the meeting")
+        self.assertIsNone(r.skill_id)
+        self.assertIn("needs the user's choice", r.reason)
+        self.assertIn("needs the user's choice", skill_routing.recent_decisions(1)[0]["reason"])
+
+    def test_a_flag_name_in_skill_id_is_read_as_the_flag(self):
+        self.choice = skill_routing.Choice(intent="report", follow_up=False, small_talk=False,
+                                           skill_id="needs_choice", reason="vague")
+        r = self.route("Write a report for the meeting")
+        self.assertIsNone(r.skill_id)
+        self.assertIn("needs the user's choice", r.reason)
+
+    def test_with_questions_switched_off_the_skill_answers(self):
+        import tool_policy_backend
+        tool_policy_backend.set_policy("ask_user_question", "never")
+        self.choice = self.choice_pick("meeting-summarization")
+        self.assertEqual(self.route("Write a report for the meeting").skill_id, "meeting-summarization")
+
+    def test_a_follow_up_needing_a_choice_goes_to_chat(self):
+        self.choice = self.choice_pick("none", follow_up=True)
+        r = self.route("now turn it into something for the board", previous_skill_id="meeting-summarization")
+        self.assertIsNone(r.skill_id)
+
+    def test_an_explicit_skill_still_wins_over_a_needed_choice(self):
+        r = self.route("#meeting-summarization write a report for the meeting")
+        self.assertEqual((r.skill_id, r.trigger), ("meeting-summarization", "explicit"))
+
     def test_requests_without_a_file_are_unchanged(self):
         import tool_policy_backend
         tool_policy_backend.set_policy("generate_file", "ask")
