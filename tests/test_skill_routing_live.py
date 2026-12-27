@@ -72,6 +72,26 @@ class LiveSkillRoutingTest(unittest.TestCase):
         self.assertLess(latencies[len(latencies) // 2], 1500)
         self.assertLess(p95, 2500)
 
+    def test_file_requests(self):
+        """DFX-145: with "Ask first", file requests go to chat (approval card);
+        with "Always allow", to the skill, which can now create the file."""
+        import tool_policy_backend
+        from langchain_core.messages import HumanMessage
+        from skill_routing_cases import FILE_CASES
+        misses = []
+        for policy in ("ask", "auto"):
+            tool_policy_backend.set_policy("generate_file", policy)
+            for message, skill in FILE_CASES:
+                r = self.router.route([HumanMessage(content=message)], thread_id="live-files")
+                expected = None if policy == "ask" else skill
+                if r.skill_id != expected:
+                    misses.append(f"{policy}: {message[:50]!r} expected {expected}, got {r.skill_id} ({r.reason})")
+        tool_policy_backend.set_policy("generate_file", "ask")
+        print(f"\nfile requests: {2 * len(FILE_CASES) - len(misses)}/{2 * len(FILE_CASES)} routed as expected")
+        for m in misses:
+            print("  MISS", m)
+        self.assertLessEqual(len(misses), 1)
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -27,6 +27,7 @@ skill_routing_log.
 """
 import json
 import logging
+import re
 import time
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
@@ -55,6 +56,9 @@ class Choice(BaseModel):
     follow_up: bool = Field(description="True only if the latest message continues or refines what the previous skill produced.")
     small_talk: bool = Field(description="True for greetings, thanks, chit-chat or questions about the assistant itself.")
     skill_id: str = Field(description="The id of the one candidate skill that should handle the request, or 'none'.")
+    wants_file: bool = Field(default=False, description=(
+        "True if the latest message asks for a downloadable file (PDF, Word, Excel, slides, CSV…) "
+        "to be created, e.g. 'make a pdf on…', 'export this as Excel', 'turn it into slides'."))
     reason: str = Field(description="Why this skill, or why none fits; at most 12 words.")
 
 
@@ -89,6 +93,7 @@ Reply with:
   skill produced (thanks or praise is not a follow-up)
 - small_talk: true for greetings, thanks, chit-chat or questions about the assistant itself
 - skill_id: one of {ids}, or none
+- wants_file: true if the latest message asks for a downloadable file (PDF, Word, Excel, slides, CSV…)
 - reason: at most 12 words"""
 
 
@@ -196,16 +201,35 @@ def _route(messages, text, previous_skill_id) -> Route:
     if choice.small_talk:
         return Route(None, "none", None, reason=choice.reason or "small talk", **base)
     if choice.follow_up and previous:
+        if choice.wants_file and not skills_backend.can_create_files(previous):
+            return Route(None, "none", None, reason=_FILE_REASON, **base)
         return Route(previous, "follow_up", None, reason="continues the previous skill's work", **base)
     chosen = next((c for c in candidates if c["skill_id"] == choice.skill_id), None)
     if chosen is None:
         why = choice.reason if choice.skill_id.lower() == "none" else f"model chose unknown skill {choice.skill_id!r}"
         return Route(None, "none", None, reason=why, **base)
+    if choice.wants_file and not skills_backend.can_create_files(chosen["skill_id"]):
+        # The skill would answer with text; chat can create the file or ask
+        # for approval first (DFX-145).
+        return Route(None, "none", None, reason=_FILE_REASON, **base)
     return Route(chosen["skill_id"], "intent", chosen["fused"], reason=choice.reason, **base)
+
+
+_FILE_REASON = "file requested; the skill can't create files here, so chat answers"
+
+
+# Without the routing model (fallback only): a plain check for "make/export
+# … as a PDF/Word/Excel/slides/CSV" (DFX-145).
+_FILE_REQUEST = re.compile(
+    r"(?i)\b(make|create|generate|export|give|turn|convert|save|produce|write|prepare|build|draft)\b"
+    r".{0,80}\b(pdf|docx?|word (?:doc|document|file)|excel|xlsx|spreadsheet|pptx|powerpoint|slides?|"
+    r"slide deck|csv)\b")
 
 
 def _fallback(text: str, why: str) -> Route:
     match = skills_backend.match_skill(text)
+    if match and _FILE_REQUEST.search(text) and not skills_backend.can_create_files(match[0]):
+        return Route(None, "none", None, reason=f"{why}; {_FILE_REASON}")
     if match:
         return Route(match[0], "fallback", match[1], reason=f"{why}; closest skill by similarity")
     return Route(None, "none", None, reason=f"{why}; no close skill")

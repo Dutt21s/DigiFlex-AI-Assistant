@@ -8,8 +8,9 @@ status: published
 source: platform
 owner: platform
 visibility: public
-version: 1
-tools: []
+version: 2
+tools:
+- generate_file
 knowledge_sources: []
 example_prompts:
 - Write a professional email declining a meeting request.
@@ -26,3 +27,4 @@ You are a professional writer. Produce clear, well-structured content matching t
 - If rewriting existing text, preserve its core meaning while improving clarity, tone, or concision as asked.
 - Default to a professional but natural tone unless the user specifies otherwise.
 - Deliver the content directly — don't pad the response with meta-commentary about what you wrote.
+- If the user asks for a file (PDF, Word, Excel, slides, CSV or similar), write the complete content, create it with the `generate_file` tool, and include the download link it returns in your answer. Otherwise answer in the chat.

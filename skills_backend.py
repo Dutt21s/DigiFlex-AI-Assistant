@@ -712,6 +712,34 @@ def step_summary(args) -> str:
     return summary if len(summary) <= STEP_SUMMARY_CHARS else summary[:STEP_SUMMARY_CHARS - 1] + "…"
 
 
+def can_create_files(skill_id: Optional[str]) -> bool:
+    """Whether a skill can create a file right now (DFX-145): its published
+    version lists generate_file, and "Create files" may run without asking.
+    Skills can't show an approval card, so with "Ask first" they hold the
+    tool back, and a file request is better answered by chat."""
+    if not skill_id:
+        return False
+    row = _get_skill_row(skill_id)  # only skills this user can see
+    if row is None or not row["current_version"] or row["status"] != "published":
+        return False
+    conn = _get_conn()
+    try:
+        version = conn.execute("SELECT content FROM skill_versions WHERE skill_id = ? AND version_number = ?",
+                               (skill_id, row["current_version"])).fetchone()
+    finally:
+        conn.close()
+    if version is None:
+        return False
+    meta, _body = split_frontmatter(version[0])
+    if FILE_TOOL not in (meta.get("tools") or []):
+        return False
+    # The same rules execute_skill applies: the registry offers it to skills
+    # here, and it may run without asking.
+    policies = tool_policy_backend.get_policies()
+    offered = {s.name for s in registry.active_specs(registry.ToolContext(source="skill"), policies)}
+    return FILE_TOOL in offered and policies.get(FILE_TOOL, tool_policy_backend.default_policy(FILE_TOOL)) == "auto"
+
+
 def execute_skill(skill_id: str, user_input: str, thread_id: str = "",
                   history: Optional[list] = None, attached_files: Optional[list[dict]] = None,
                   message_attachments: Optional[list[dict]] = None,
@@ -892,7 +920,11 @@ def execute_skill(skill_id: str, user_input: str, thread_id: str = "",
 
 # ========== Pre-built platform skills (seeded idempotently on import) ==========
 
-_PLATFORM_SKILLS = [
+# The built-in skills as they were before they could create files. The
+# shipped versions (_PLATFORM_SKILLS, below) add file creation to each; these
+# also serve as each skill's previous revision, so the start-up upgrade
+# (DFX-76) moves untouched installs forward (DFX-145).
+_PLATFORM_SKILLS_BEFORE_FILES = [
     {
         "id": "document-analysis",
         "name": "Document Analysis",
@@ -1055,6 +1087,28 @@ _PLATFORM_SKILLS = [
 ]
 
 
+# DFX-145: every built-in skill can deliver its work as a file. Without
+# generate_file, "make a PDF on …" routed to a skill came back as text.
+FILE_TOOL = "generate_file"
+FILE_INSTRUCTION = (
+    "- If the user asks for a file (PDF, Word, Excel, slides, CSV or similar), write the complete "
+    "content, create it with the `generate_file` tool, and include the download link it returns in "
+    "your answer. Otherwise answer in the chat."
+)
+
+
+def _with_file_creation(spec: dict) -> dict:
+    """The next revision of a built-in skill: same skill, plus generate_file
+    and one instruction line on when to use it."""
+    return {**spec,
+            "revision": spec.get("revision", 1) + 1,
+            "tools": [*spec["tools"], FILE_TOOL] if FILE_TOOL not in spec["tools"] else list(spec["tools"]),
+            "body": spec["body"].rstrip() + "\n" + FILE_INSTRUCTION}
+
+
+_PLATFORM_SKILLS = [_with_file_creation(s) for s in _PLATFORM_SKILLS_BEFORE_FILES]
+
+
 # Earlier revisions of built-in skills, exactly as they were seeded: every
 # field a user can change. upgrade_platform_skills() moves a skill to its
 # current revision only when its published version still equals one of these
@@ -1087,6 +1141,14 @@ _PLATFORM_SKILL_HISTORY = {
         },
     ],
 }
+
+# Each skill's revision before file creation (DFX-145) is an earlier revision too.
+for _before in _PLATFORM_SKILLS_BEFORE_FILES:
+    _PLATFORM_SKILL_HISTORY.setdefault(_before["id"], []).append(
+        {**{k: _before[k] for k in ("tools", "description", "category", "example_prompts", "input_requirements",
+                                    "output_format", "body")},
+         "revision": _before.get("revision", 1)})
+del _before
 
 # The fields a revision is compared on (besides the instructions).
 _REVISION_FIELDS = ("tools", "description", "category", "example_prompts", "input_requirements", "output_format")
@@ -1173,7 +1235,10 @@ def _upgrade_platform_skill(spec: dict, history: list, log) -> bool:
         log.info("Built-in skill %s was customised, so it was not upgraded to revision %s.",
                  slug, spec.get("revision", 1))
         return False
-    if draft is not None and not _same_revision(draft, published):
+    # A file that already holds the new revision isn't a user's draft: it is
+    # what git checked out with the new code (the files are committed;
+    # DFX-145 review). Publish it like any other upgrade.
+    if draft is not None and not (_same_revision(draft, published) or _same_revision(draft, current)):
         log.warning("Built-in skill %s has unpublished changes, so it was not upgraded.", slug)
         return False
 
