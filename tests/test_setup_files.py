@@ -127,6 +127,41 @@ class ComposeTest(unittest.TestCase):
         self.assertIn('proxy_set_header X-Workspace-Id "";', text)
 
 
+class CpuTorchTest(unittest.TestCase):
+    """DFX-150: Linux installs PyTorch's CPU build, never PyPI's CUDA build."""
+
+    def test_the_lock_has_no_cuda_packages_and_a_cpu_torch_for_linux(self):
+        import tomllib
+        with open(os.path.join(ROOT, "uv.lock"), "rb") as f:
+            packages = tomllib.load(f)["package"]
+        names = {p["name"] for p in packages}
+        self.assertEqual({n for n in names if n.startswith(("nvidia-", "cuda-")) or n == "triton"}, set())
+        cpu = [p for p in packages if p["name"] == "torch"
+               and p["source"].get("registry") == "https://download.pytorch.org/whl/cpu"]
+        self.assertEqual(len(cpu), 1)
+        self.assertTrue(cpu[0]["version"].endswith("+cpu"))
+        wheels = " ".join(w["url"] for w in cpu[0]["wheels"])
+        for arch in ("manylinux_2_28_aarch64", "manylinux_2_28_x86_64"):   # Apple Silicon and Intel Docker
+            self.assertIn(f"cp314-cp314-{arch}", wheels)
+
+    def test_requirements_txt_can_find_the_cpu_build(self):
+        # Without the extra index, pip on Linux can't find torch==…+cpu.
+        text = read("requirements.txt")
+        self.assertIn("--extra-index-url https://download.pytorch.org/whl/cpu", text)
+        self.assertRegex(text, r"(?m)^torch==[\d.]+\+cpu ; sys_platform == 'linux'$")
+        self.assertNotRegex(text, r"(?m)^(nvidia-|cuda-|triton)")
+        self.assertIn("--emit-index-url", text.splitlines()[1])           # the documented command
+
+    def test_the_cpu_index_is_used_for_torch_only(self):
+        import tomllib
+        with open(os.path.join(ROOT, "pyproject.toml"), "rb") as f:
+            uv = tomllib.load(f)["tool"]["uv"]
+        index = next(i for i in uv["index"] if i["name"] == "pytorch-cpu")
+        self.assertTrue(index["explicit"])                                # nothing else is looked up there
+        self.assertEqual(list(uv["sources"]), ["torch"])
+        self.assertEqual(uv["sources"]["torch"], [{"index": "pytorch-cpu", "marker": "sys_platform == 'linux'"}])
+
+
 class RepoFilesTest(unittest.TestCase):
     def test_no_database_or_checkpoint_file_is_tracked(self):
         tracked = subprocess.run(["git", "ls-files"], cwd=ROOT, capture_output=True, text=True).stdout.split()
