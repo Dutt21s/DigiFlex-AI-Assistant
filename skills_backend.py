@@ -41,6 +41,7 @@ import attachments
 import context_backend
 import tool_policy_backend
 from core.tools import registry, runner, todo, web_fetch
+from core import model_text
 import db
 import request_context
 
@@ -832,6 +833,7 @@ def execute_skill(skill_id: str, user_input: str, thread_id: str = "",
             except Exception:
                 logging.getLogger(__name__).warning("Could not list Space files for this skill run", exc_info=True)
         system_text = attachments.system_prompt_section(attached_files, mentioned) + body
+        system_text += "\n\n" + model_text.PROMPT_RULE   # DFX-143
         if knowledge_sources:
             system_text += (
                 "\n\nYou have access to these specific uploaded files via "
@@ -967,6 +969,8 @@ def execute_skill(skill_id: str, user_input: str, thread_id: str = "",
             response = llm.invoke(messages)
             final_text = response.content
 
+        # The model's own citation markup is never stored (DFX-143).
+        final_text = model_text.strip_content(final_text)
         if not final_text:
             final_text = "The skill didn't produce a final answer — it may need more steps, or clearer input."
 

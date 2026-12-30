@@ -29,6 +29,24 @@ const ALLOWED_ATTR = ["href", "title", "start", "align"];
 // so they survive DOMPurify (which strips relative hrefs by default).
 const GENERATED_LINK_RE = /\[([^\]]+)\]\(\s*(\/api\/generated\/[^\s)]+)\s*\)/g;
 
+// The model's own citation markup (DFX-143), e.g. U+E200 "cite" U+E202
+// "turn0search0" U+E201: private-use characters that would show as boxes
+// plus "citeturn0search0". Same rules as core/model_text.py, which keeps it
+// out of stored answers; stripping here also cleans messages saved before
+// that. This runs on the whole text so far, so a span split across streamed
+// tokens is removed while it is still open (the unclosed-tail rule).
+const MARKUP_SPAN_RE = /\uE200[^\uE200\uE201]*\uE201/g;
+const MARKUP_UNCLOSED_TAIL_RE = /\uE200[^\uE200\uE201\n]{0,200}$/;
+const MARKUP_STRAY_RE = /[\uE200-\uE2FF]/g;
+
+export function stripModelMarkup(text: string): string {
+  if (!/[\uE200-\uE2FF]/.test(text)) return text;
+  return text
+    .replace(MARKUP_SPAN_RE, "")
+    .replace(MARKUP_UNCLOSED_TAIL_RE, "")
+    .replace(MARKUP_STRAY_RE, "");
+}
+
 /**
  * Splits raw assistant markdown into a sequence of rendered-HTML chunks and
  * citation clusters. A "cluster" is one or more [Title](url) links that
@@ -36,7 +54,8 @@ const GENERATED_LINK_RE = /\[([^\]]+)\]\(\s*(\/api\/generated\/[^\s)]+)\s*\)/g;
  * for the same claim) — those collapse into a single interactive badge
  * rather than a string of long raw links.
  */
-export function parseMessageIntoSegments(text: string): MessageSegment[] {
+export function parseMessageIntoSegments(rawText: string): MessageSegment[] {
+  const text = stripModelMarkup(rawText);
   const matches = [...text.matchAll(CITATION_RE)];
   if (matches.length === 0) {
     return [{ type: "html", html: renderMarkdown(text) }];
