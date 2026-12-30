@@ -26,6 +26,7 @@ sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import test_tool_approval as harness  # noqa: E402  (stubs + langgraph_backend on a temp DB)
 from core.settings import DEFAULT_TIMEZONE, Settings, get_settings  # noqa: E402
 from core.tools import registry, runner, utilities  # noqa: E402
+from core import dates  # noqa: E402  (the prompt date comes from here, DFX-148)
 from core.tools.registry import ToolContext  # noqa: E402
 
 WINTER = datetime(2026, 12, 27, 12, 0, 0, tzinfo=timezone.utc)
@@ -113,10 +114,10 @@ class SettingsTest(unittest.TestCase):
             def now(cls, tz=None):
                 return late.astimezone(tz) if tz else late.replace(tzinfo=None)
 
-        with mock.patch.object(harness.lb, "datetime", FrozenDatetime), \
+        with mock.patch.object(dates, "datetime", FrozenDatetime), \
                 mock.patch.dict(os.environ, {"DFX_TIMEZONE": ""}):
             self.assertIn("Monday, December 28, 2026", harness.lb.build_system_prompt([]).content)
-        with mock.patch.object(harness.lb, "datetime", FrozenDatetime), \
+        with mock.patch.object(dates, "datetime", FrozenDatetime), \
                 mock.patch.dict(os.environ, {"DFX_TIMEZONE": "Europe/London"}):
             self.assertIn("Sunday, December 27, 2026", harness.lb.build_system_prompt([]).content)
 

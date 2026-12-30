@@ -2325,6 +2325,16 @@ class SkillContextAndFilesTest(unittest.TestCase):
         system = next(m for m in self.sent[-1] if isinstance(m, SystemMessage))
         self.assertIn(model_text.PROMPT_RULE, system.content)
 
+    def test_every_skill_prompt_starts_with_todays_date(self):
+        # DFX-148: skills get the same date paragraph as chat.
+        from langchain_core.messages import SystemMessage
+        from core import dates
+        with mock.patch.object(dates, "today_text", return_value="Wednesday, December 30, 2026"):
+            skills.execute_skill("content-writing", "write a haiku", "t-date")
+        system = next(m for m in self.sent[-1] if isinstance(m, SystemMessage))
+        self.assertTrue(system.content.startswith("Today's date is Wednesday, December 30, 2026."))
+        self.assertIn("anything dated before today has already happened", system.content)
+
     def test_a_skill_that_doesnt_plan_returns_no_checklist(self):
         out = skills.execute_skill("content-writing", "write a haiku", "t-plan")
         self.assertIsNone(out["todos"])
@@ -2752,6 +2762,33 @@ class PlatformSkillUpgradeTest(unittest.TestCase):
                 self.assertEqual(conn.execute("SELECT current_version FROM skills WHERE id=?", (slug,)).fetchone()[0], 1)
         finally:
             conn.close()
+
+    def test_an_install_at_revision_2_gets_the_date_check(self):
+        """DFX-148: Web Research as DFX-145 shipped it moves to the next
+        revision, which checks found dates against today's."""
+        conn = db.connect()
+        try:
+            for table in ("skill_versions", "skill_tool_permissions", "skills"):
+                conn.execute(f"DELETE FROM {table}")
+            conn.commit()
+        finally:
+            conn.close()
+        shipped = skills._PLATFORM_SKILL_HISTORY["web-research"][-1]
+        self.assertEqual(shipped["revision"], self.spec["revision"] - 1)
+        self.assertIn("generate_file", shipped["tools"])                 # the DFX-145 revision
+        self.assertNotIn(skills.DATE_CHECK_INSTRUCTION, shipped["body"])
+        with mock.patch.dict(self.spec, {k: shipped[k] for k in (*skills._REVISION_FIELDS, "body", "revision")}):
+            skills.ensure_platform_skills_seeded()
+        self.assertEqual(skills.upgrade_platform_skills(), ["web-research"])
+        self.assertIn(skills.DATE_CHECK_INSTRUCTION, self.file_text())
+        self.assertEqual(self.published_tools(), ["generate_file", "web_fetch", "web_search"])
+        self.assertEqual(skills.upgrade_platform_skills(), [])           # once
+
+    def test_the_committed_skill_file_matches_the_shipped_revision(self):
+        # The repo's SKILL.md is what the start-up upgrade writes (DFX-145, DFX-148).
+        meta, body = skills.split_frontmatter(open(os.path.join(ROOT, "skills", "platform", "web-research",
+                                                                "SKILL.md"), encoding="utf-8").read())
+        self.assertTrue(skills._same_revision(skills._revision_of(meta, body), skills._spec_revision(self.spec)))
 
     def test_a_skill_the_user_edited_is_left_alone(self):
         path = skills._file_path_for("platform", "web-research")
