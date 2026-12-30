@@ -482,7 +482,13 @@ def threads_messages(thread_id: str):
                 continue
             content = re.sub(r"<think>.*?</think>", "", content, flags=re.DOTALL).strip()
             if content:
-                result.append({"role": "assistant", "content": content})
+                item = {"role": "assistant", "content": content}
+                # A skill's tool steps, saved on its answer (DFX-135). Chats saved
+                # before that have none, and their answers simply show no steps.
+                steps = (m.additional_kwargs or {}).get("skill_steps")
+                if isinstance(steps, list) and steps:
+                    item["steps"] = [s for s in steps if isinstance(s, dict)]
+                result.append(item)
     return result
 
 

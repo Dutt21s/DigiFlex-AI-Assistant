@@ -35,7 +35,7 @@ export interface Message {
   role: Role;
   content: string;
   attachments?: Attachment[];
-  steps?: ReasoningStep[]; // a skill's tool steps, this session only (not stored)
+  steps?: ReasoningStep[]; // a skill's tool steps, saved on its answer (DFX-135)
 }
 
 export interface ThreadSummary {

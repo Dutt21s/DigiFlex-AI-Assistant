@@ -174,3 +174,24 @@ test("DFX-75: Tools & permissions still loads from the registry, and a policy ch
   await dialog.getByRole("button", { name: /Reset to default/ }).click();
   await expect(files.getByRole("radio", { name: "Ask first" })).toHaveAttribute("aria-checked", "true");
 });
+
+test("DFX-135: a skill's steps are still on its answer after switching chats", async ({ page }) => {
+  await page.goto("/");
+  // The fake model calls a tool the skill doesn't have once (tests/e2e_server.py):
+  // a "blocked" step, run through the real graph and saved in the real checkpoint.
+  await box(page).fill("#content-writing a short note on Kolkata concerts [e2e:blocked-tool]");
+  await page.getByRole("button", { name: "Send message" }).click();
+  await expect(answer(page)).toContainText("No attached files reached the model", { timeout: 30_000 });
+  const steps = () => answer(page).locator("details.skill-steps-done");
+  await expect(steps().locator("summary")).toHaveText("Used 1 tool · 1 didn't run");
+
+  await page.getByRole("button", { name: /New chat/ }).first().click();
+  await expect(page.locator(".chat-message.assistant")).toHaveCount(0);
+  await page.getByRole("button", { name: /Kolkata|note/i }).first().click();
+
+  await expect(answer(page)).toContainText("No attached files reached the model");
+  await expect(steps().locator("summary")).toHaveText("Used 1 tool · 1 didn't run");
+  await steps().locator("summary").click();
+  await expect(steps().getByRole("listitem")).toHaveText([/e2e_unlisted_tool/]);
+  await expect(steps().getByRole("listitem").first()).toContainText("query: Kolkata concerts");
+});

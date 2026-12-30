@@ -3165,3 +3165,70 @@ class TodoApiTest(ApiTestBase):
             events = [_json.loads(c[len("data: "):]) for c in "".join(api._stream_graph_events({"messages": []}, tid))
                       .split("\n\n") if c.startswith("data: ")]
         self.assertIn({"type": "todo_updated", "todos": self.TODOS}, events)
+
+
+class SkillStepsSavedTest(ApiTestBase):
+    """DFX-135: a skill's tool steps are saved on its answer (final status per
+    tool call), so a reopened chat still shows "Used N tools"."""
+
+    @staticmethod
+    def fake_skill(**kwargs):
+        on_step = kwargs["on_step"]
+        base = {"skill_id": "web-research", "summary": "query: concerts"}
+        on_step({**base, "tool_call_id": "c1", "index": 1, "tool": "web_search", "status": "running"})
+        on_step({**base, "tool_call_id": "c1", "index": 1, "tool": "web_search", "status": "done"})
+        on_step({**base, "tool_call_id": "c2", "index": 2, "tool": "generate_file", "status": "blocked"})
+        on_step({**base, "tool_call_id": "c3", "index": 3, "tool": "web_fetch", "status": "running"})
+        on_step({**base, "tool_call_id": "c3", "index": 3, "tool": "web_fetch", "status": "error"})
+        on_step({**base, "tool_call_id": "c4", "index": 4, "tool": "web_search", "status": "running"})  # never ends
+        return {"content": "Two concerts in January.", "skill_name": "Web Research"}
+
+    def run_node(self, execute):
+        from langchain_core.messages import HumanMessage
+        sent = []
+        with mock.patch.object(graph_backend.skills_backend, "execute_skill", side_effect=execute), \
+                mock.patch.object(graph_backend, "_skill_step_writer", return_value=sent.append):
+            update = graph_backend.skill_execution_node(
+                {"messages": [HumanMessage(content="concerts in Kolkata")], "active_skill_id": "web-research",
+                 "active_skill_trigger": "intent"}, {"configurable": {"thread_id": "t1"}})
+        return update["messages"][0], sent
+
+    def test_the_answer_keeps_each_steps_final_status_and_still_streams_them(self):
+        msg, sent = self.run_node(lambda *a, **kw: self.fake_skill(**kw))
+        self.assertEqual(len(sent), 6)                                  # every event still goes out live
+        self.assertEqual(msg.additional_kwargs["skill_steps"], [
+            {"tool_call_id": "c1", "index": 1, "tool": "web_search", "summary": "query: concerts", "status": "done"},
+            {"tool_call_id": "c2", "index": 2, "tool": "generate_file", "summary": "query: concerts", "status": "blocked"},
+            {"tool_call_id": "c3", "index": 3, "tool": "web_fetch", "summary": "query: concerts", "status": "error"},
+            # A call the skill never finished is saved as failed, not running forever.
+            {"tool_call_id": "c4", "index": 4, "tool": "web_search", "summary": "query: concerts", "status": "error"},
+        ])
+
+    def test_a_skill_without_tool_calls_saves_no_steps(self):
+        msg, _ = self.run_node(lambda *a, **kw: {"content": "A haiku.", "skill_name": "Content Writing"})
+        self.assertNotIn("skill_steps", msg.additional_kwargs)
+
+    def test_messages_returns_saved_steps_and_old_answers_have_none(self):
+        from langchain_core.messages import AIMessage, HumanMessage
+        steps = [{"tool_call_id": "c1", "index": 1, "tool": "web_search", "summary": "q", "status": "done"}]
+        state = mock.Mock(values={"messages": [
+            HumanMessage(content="concerts"),
+            AIMessage(content="Two concerts.", additional_kwargs={"skill_name": "Web Research", "skill_steps": steps}),
+            HumanMessage(content="and before?"),
+            AIMessage(content="An older answer.", additional_kwargs={"skill_name": "Web Research"}),  # saved before DFX-135
+        ]}, tasks=[])
+        import threads_backend
+        threads_backend.backfill([])
+        threads_backend.touch("t1", "a chat")
+        with mock.patch.object(api.chatbot, "get_state", return_value=state):
+            msgs = self.client.get("/api/threads/t1/messages").json()
+        self.assertEqual(msgs[1], {"role": "assistant", "content": "Two concerts.", "steps": steps})
+        self.assertEqual(msgs[3], {"role": "assistant", "content": "An older answer."})
+
+    def test_steps_survive_the_checkpoint(self):
+        # The saved form is what the SQLite checkpointer writes and reads back.
+        from langgraph.checkpoint.serde.jsonplus import JsonPlusSerializer
+        msg, _ = self.run_node(lambda *a, **kw: self.fake_skill(**kw))
+        serde = JsonPlusSerializer()
+        back = serde.loads_typed(serde.dumps_typed(msg))
+        self.assertEqual(back.additional_kwargs["skill_steps"], msg.additional_kwargs["skill_steps"])

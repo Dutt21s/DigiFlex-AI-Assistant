@@ -206,13 +206,22 @@ def skill_execution_node(state: ChatState, config):
     # Every skill run sees the conversation so far (DFX-26).
     history = skill_routing.conversation_history(state["messages"])
     # Skills read attached files like chat does (DFX-105). Each tool call the
-    # skill makes goes out on the custom stream as a reasoning step (DFX-115);
-    # it is not stored, so the activity panel stays chat-turn tools only.
+    # skill makes goes out on the custom stream as a reasoning step (DFX-115),
+    # and its final status is kept on the answer, so a reopened chat still
+    # shows "Used N tools" (DFX-135). The activity panel stays chat-turn tools only.
+    steps: list[dict] = []
+    writer = _skill_step_writer()
+
+    def on_step(step: dict):
+        record_skill_step(steps, step)
+        if writer is not None:
+            writer(step)
+
     result = skills_backend.execute_skill(
         skill_id, last_human.content if last_human else "", thread_id, history=history,
         attached_files=attachments.thread_attachments(state["messages"]),
         message_attachments=attachments.attachments_of(last_human) if last_human else [],
-        on_step=_skill_step_writer(),
+        on_step=on_step,
         todos=state.get("todos"), on_todos=_send_todos,   # the checklist works in skills too (DFX-77)
         on_retract=_send_retract,
     )
@@ -224,6 +233,7 @@ def skill_execution_node(state: ChatState, config):
             "skill_name": result["skill_name"],
             "confidence": state.get("active_skill_confidence"),
             "trigger": state.get("active_skill_trigger"),
+            **({"skill_steps": stored_skill_steps(steps)} if steps else {}),
         },
     )
     # Reset routing state so the next turn starts from a clean slate.
@@ -235,6 +245,26 @@ def skill_execution_node(state: ChatState, config):
 
 
 SKILL_STEP_KIND = "skill_step"
+_STEP_FIELDS = ("tool_call_id", "index", "tool", "summary", "status")
+
+
+def record_skill_step(steps: list[dict], step: dict) -> None:
+    """Keeps one entry per tool call, updated to its latest status (DFX-135).
+    Keyed like the frontend's upsertStep: tool_call_id, else the index."""
+    entry = {k: step.get(k) for k in _STEP_FIELDS}
+    key = entry["tool_call_id"] or str(entry["index"])
+    for i, old in enumerate(steps):
+        if (old["tool_call_id"] or str(old["index"])) == key:
+            steps[i] = {**old, **entry}
+            return
+    steps.append(entry)
+
+
+def stored_skill_steps(steps: list[dict]) -> list[dict]:
+    """The steps as saved on the answer: in call order, and a step that never
+    finished (the skill stopped mid-call) is saved as failed, not running."""
+    out = [dict(s, status="error") if s.get("status") == "running" else dict(s) for s in steps]
+    return sorted(out, key=lambda s: s.get("index") or 0)
 
 
 def _skill_step_writer():
