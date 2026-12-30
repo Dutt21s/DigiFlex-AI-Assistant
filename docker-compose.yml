@@ -1,0 +1,46 @@
+# One-command setup (DFX-122):
+#
+#   cp -n .env.example .env   # only if you have no .env yet (-n never overwrites); then set OPENAI_API_KEY
+#   docker compose up --build
+#   open http://localhost:8080
+#
+# The knowledge graph's own Neo4j, optional:  docker compose --profile kg up --build
+# (and in .env: NEO4J_URI=bolt://neo4j:7687, NEO4J_USERNAME=neo4j, NEO4J_PASSWORD=…).
+name: digiflex
+
+services:
+  api:
+    build:
+      context: .
+      dockerfile: docker/api.Dockerfile
+    env_file:
+      - path: .env
+        required: false
+    volumes:
+      - dfx-data:/data          # chats, Space, index, skills, model cache
+    restart: unless-stopped
+
+  frontend:
+    build:
+      context: .
+      dockerfile: docker/frontend.Dockerfile
+    ports:
+      - "8080:80"
+    depends_on:
+      api:
+        condition: service_healthy
+    restart: unless-stopped
+
+  neo4j:
+    image: neo4j:5
+    profiles: ["kg"]
+    environment:
+      # Fails to start without NEO4J_PASSWORD in .env (at least 8 characters).
+      NEO4J_AUTH: "neo4j/${NEO4J_PASSWORD:-}"
+    volumes:
+      - neo4j-data:/data
+    restart: unless-stopped
+
+volumes:
+  dfx-data:
+  neo4j-data:
