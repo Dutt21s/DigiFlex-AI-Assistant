@@ -1,6 +1,6 @@
 # One-command setup (DFX-122):
 #
-#   cp .env.example .env      # then set OPENAI_API_KEY
+#   cp -n .env.example .env   # only if you have no .env yet (-n never overwrites); then set OPENAI_API_KEY
 #   docker compose up --build
 #   open http://localhost:8080
 #

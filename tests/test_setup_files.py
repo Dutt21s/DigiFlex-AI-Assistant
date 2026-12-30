@@ -136,7 +136,15 @@ class RepoFilesTest(unittest.TestCase):
         text = read("README.md")
         self.assertIn("### Quick start with Docker", text)
         self.assertIn("docker compose up --build", text)
-        self.assertIn("cp .env.example .env", text)
+        self.assertIn("cp -n .env.example .env", text)
+
+    def test_no_setup_instruction_can_overwrite_an_existing_env(self):
+        # A plain "cp .env.example .env" replaced a real .env (with keys) by the
+        # empty template during DFX-122 testing; every instruction uses -n.
+        for name in ("README.md", "docker-compose.yml", ".env.example"):
+            for line in read(name).splitlines():
+                if re.search(r"\bcp\b.*\.env\.example\s+\.env\b", line):
+                    self.assertRegex(line, r"\bcp\s+-n\b", f"{name}: {line.strip()}")
 
 
 if __name__ == "__main__":

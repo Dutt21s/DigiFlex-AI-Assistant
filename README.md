@@ -8,7 +8,7 @@
 Needs [Docker](https://docs.docker.com/get-docker/) with Compose v2.24 or later.
 
 ```bash
-cp .env.example .env              # then set OPENAI_API_KEY
+cp -n .env.example .env           # only if you have no .env yet; then set OPENAI_API_KEY
 docker compose up --build         # first start downloads the search model; give it a minute
 ```
 
@@ -31,7 +31,7 @@ For development, run the API and the frontend directly as below.
 ### 1. Environment variables (`.env` in the project root)
 
 ```bash
-cp .env.example .env
+cp -n .env.example .env   # -n: never overwrites an existing .env
 ```
 
 `.env.example` lists every variable with its default and what it does. Only
