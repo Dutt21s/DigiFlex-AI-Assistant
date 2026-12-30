@@ -2311,6 +2311,20 @@ class SkillContextAndFilesTest(unittest.TestCase):
         self.assertEqual((out["content"], retracts), ("final", [1]))
         self.assertFalse(any(getattr(m, "content", None) == "early" for m in self.sent[-1]))
 
+    def test_a_skill_answer_is_stored_without_the_models_citation_markup(self):
+        # DFX-143: the model's own U+E200… citation markup never reaches the stored answer,
+        # with or without tool calls, and the skill prompt says to cite with tool tags only.
+        import re
+        from langchain_core.messages import AIMessage, SystemMessage
+        from core import model_text
+        markup = "\ue200cite\ue202turn0search0\ue201"
+        self.script = [AIMessage(content=f"Tickets go on sale Monday [Gigs](https://example.com/g).{markup}")]
+        out = skills.execute_skill("content-writing", "write it", "t-cite")
+        self.assertEqual(out["content"], "Tickets go on sale Monday [Gigs](https://example.com/g).")
+        self.assertIsNone(re.search("[\ue200-\ue2ff]", out["content"]))
+        system = next(m for m in self.sent[-1] if isinstance(m, SystemMessage))
+        self.assertIn(model_text.PROMPT_RULE, system.content)
+
     def test_a_skill_that_doesnt_plan_returns_no_checklist(self):
         out = skills.execute_skill("content-writing", "write a haiku", "t-plan")
         self.assertIsNone(out["todos"])

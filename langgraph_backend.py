@@ -21,7 +21,7 @@ import db
 import attachments
 from core.tools import ask_user, registry, runner, todo, web_fetch
 from core.settings import get_settings
-from core import titles
+from core import model_text, titles
 from core.tools.registry import ToolContext
 
 # Chat's tools come from the tool registry (core/tools/specs.py, DFX-75).
@@ -111,7 +111,7 @@ def build_system_prompt(enabled_tools=None, attached_files=None, mentioned_files
         "your own numbering or link format. If you use the same source "
         "again later in the answer, copy its tag again at that point too. "
         "Do not add a separate 'Sources' section — the inline copied tags "
-        "are the only citations needed.\n\n"
+        "are the only citations needed. " + model_text.PROMPT_RULE + "\n\n"
         + attachments.system_prompt_section(attached_files or [], mentioned_files) +
         # DFX-78: a "meeting recap" deck was once built from an unrelated
         # uploaded file found by a loose search, instead of asking for the notes.
@@ -290,6 +290,8 @@ def chat_node(state: ChatState, config=None):
         # call alone gets a reminder; it's never stored in the conversation.
         model_input = [*model_input, HumanMessage(content=todo.reminder(state.get("todos") or []))]
     response = model.invoke(model_input)
+    # The model's own citation markup is never stored (DFX-143).
+    response.content = model_text.strip_content(response.content)
     return {"messages": [response], "todo_reminder": False}
 
 
