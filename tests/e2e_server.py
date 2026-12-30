@@ -31,10 +31,13 @@ os.chdir(WORKDIR)  # chatbot.db, uploaded_docs/, faiss_index/, … all live here
 sys.path.insert(0, ROOT)
 
 from langchain_core.language_models.chat_models import BaseChatModel  # noqa: E402
-from langchain_core.messages import AIMessage, HumanMessage  # noqa: E402
+from langchain_core.messages import AIMessage, HumanMessage, ToolMessage  # noqa: E402
 from langchain_core.outputs import ChatGeneration, ChatResult  # noqa: E402
 
 _FILE_BLOCK = re.compile(r"--- Attached file: (.+?) ---\n(.*?)\n--- End of attached file", re.S)
+# A message with this marker makes the fake call a tool no skill has, once:
+# a skill reports it as a "blocked" step without running anything (DFX-135).
+BLOCKED_TOOL_MARKER = "[e2e:blocked-tool]"
 
 
 class FakeChatModel(BaseChatModel):
@@ -51,6 +54,11 @@ class FakeChatModel(BaseChatModel):
     def _generate(self, messages, stop=None, run_manager=None, **kwargs):
         last = next((m for m in reversed(messages) if isinstance(m, HumanMessage)), None)
         text = last.content if last and isinstance(last.content, str) else ""
+        if BLOCKED_TOOL_MARKER in text:
+            after = messages[messages.index(last) + 1:]
+            if not any(isinstance(m, ToolMessage) for m in after):
+                call = {"name": "e2e_unlisted_tool", "args": {"query": "Kolkata concerts"}, "id": "e2e-step-1"}
+                return ChatResult(generations=[ChatGeneration(message=AIMessage(content="", tool_calls=[call]))])
         files = _FILE_BLOCK.findall(text)
         if files:
             parts = [f"{name} begins: “{' '.join(body.split())[:60]}” (📄 {name})" for name, body in files]
