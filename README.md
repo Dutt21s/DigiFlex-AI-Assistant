@@ -23,8 +23,9 @@ Knowledge graph with a local Neo4j: set `NEO4J_URI=bolt://neo4j:7687`,
 `docker compose --profile kg up --build`. Neo4j Aura works too: put its URI and
 credentials in `.env` and skip the profile.
 
-The image installs PyTorch's default Linux build, which brings CUDA libraries
-and makes the API image large (several GB).
+On Linux (and so in the image) PyTorch comes from its CPU-only index, set in
+`pyproject.toml` (DFX-150); PyPI's default build brings CUDA libraries the app
+never uses and made the image about 21 GB.
 
 For development, run the API and the frontend directly as below.
 
@@ -67,7 +68,7 @@ Without uv: `python -m venv .venv && .venv/bin/pip install -r requirements.txt`.
 and run `uv lock`), then regenerate `requirements.txt`:
 
 ```bash
-uv export --frozen --no-hashes --no-dev --no-emit-project --format requirements-txt -o requirements.txt
+uv export --frozen --no-hashes --no-dev --no-emit-project --emit-index-url --format requirements-txt -o requirements.txt
 ```
 
 Commit `pyproject.toml`, `uv.lock` and `requirements.txt` together.

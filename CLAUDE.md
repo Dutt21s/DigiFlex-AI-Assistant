@@ -100,7 +100,7 @@ DFX-16 (deferred) — put new checks in `tests/`.
 - **Outbound requests** (any fetch tool): only URLs from the conversation, block private
   networks after DNS resolution and on every redirect.
 - **Dependencies:** add to `pyproject.toml`, `uv lock`, regenerate `requirements.txt`
-  (`uv export --frozen --no-hashes --no-dev --no-emit-project --format requirements-txt -o requirements.txt`).
+  (`uv export --frozen --no-hashes --no-dev --no-emit-project --emit-index-url --format requirements-txt -o requirements.txt`).
   Check new packages for advisories (OSV) and for brand-new transitive dependencies.
   `langsmith` is held `<0.12` on purpose (see `pyproject.toml`).
 - Keep UI wording plain; match the existing component and CSS patterns.

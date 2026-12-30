@@ -32,6 +32,10 @@ dependencies = [
     # Search index (RAG)
     "langchain-huggingface>=1.2.2",
     "sentence-transformers>=6.3.0",
+    # Listed directly only to choose where it comes from (DFX-150): on Linux the
+    # CPU build (see [tool.uv.sources]), not PyPI's CUDA build, which made the
+    # Docker image ~21 GB. Search embeddings never use a GPU.
+    "torch>=2.16.0",
     "faiss-cpu>=1.16.1",
     "numpy>=2.5.2",
     # Reading uploads (Markdown conversion, OCR) and generating files
@@ -59,3 +63,13 @@ package = false
 # dependency, meteorjson (first released 2026-12-09), not yet reviewed.
 # Lift this deliberately, after checking it.
 constraint-dependencies = ["langsmith<0.12"]
+
+# PyTorch's CPU-only wheels, used for torch on Linux only (DFX-150). Explicit:
+# nothing else is ever looked up there. macOS keeps PyPI's wheels.
+[[tool.uv.index]]
+name = "pytorch-cpu"
+url = "https://download.pytorch.org/whl/cpu"
+explicit = true
+
+[tool.uv.sources]
+torch = [{ index = "pytorch-cpu", marker = "sys_platform == 'linux'" }]
