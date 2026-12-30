@@ -3,32 +3,40 @@
 
 ## Setup
 
+### Quick start with Docker
+
+Needs [Docker](https://docs.docker.com/get-docker/) with Compose v2.24 or later.
+
+```bash
+cp .env.example .env              # then set OPENAI_API_KEY
+docker compose up --build         # first start downloads the search model; give it a minute
+```
+
+Open http://localhost:8080. The `api` service runs the FastAPI backend (with
+Tesseract for OCR) and keeps chats, Space, the search index and skills in the
+`dfx-data` volume; `frontend` serves the built React app with nginx and passes
+`/api` to the API. `docker compose down` stops it and keeps your data;
+`docker compose down -v` deletes the data too.
+
+Knowledge graph with a local Neo4j: set `NEO4J_URI=bolt://neo4j:7687`,
+`NEO4J_USERNAME=neo4j` and `NEO4J_PASSWORD` (8+ characters) in `.env`, then
+`docker compose --profile kg up --build`. Neo4j Aura works too: put its URI and
+credentials in `.env` and skip the profile.
+
+The image installs PyTorch's default Linux build, which brings CUDA libraries
+and makes the API image large (several GB).
+
+For development, run the API and the frontend directly as below.
+
 ### 1. Environment variables (`.env` in the project root)
 
 ```bash
-GROQ_API_KEY=your_groq_key
-
-# Optional — enables the OpenAI fallback for knowledge-graph extraction,
-# which is more reliable for structured output than Groq under load
-OPENAI_API_KEY=your_openai_key
-
-# Optional — enables the Knowledge Graph feature. Without these, Space
-# still works for RAG; the KG build button just won't appear.
-NEO4J_URI=neo4j+s://your-instance.databases.neo4j.io
-NEO4J_USERNAME=neo4j
-NEO4J_PASSWORD=your_neo4j_password
-NEO4J_DATABASE=neo4j
-
-# Optional — context budgets for the chat model (DFX-10). Defaults are
-# model-aware (see MODEL_CONTEXT_BUDGETS in context_backend.py: 64k for
-# gpt-6-luna, 32k otherwise); each tool result is capped at 6k tokens and
-# cut with a visible "[truncated …]" marker.
-CONTEXT_HISTORY_MAX_TOKENS=64000
-CONTEXT_TOOL_RESULT_MAX_TOKENS=6000
-
-# Optional — largest file Space accepts, in MB (DFX-11). Default 50.
-MAX_UPLOAD_MB=50
+cp .env.example .env
 ```
+
+`.env.example` lists every variable with its default and what it does. Only
+`OPENAI_API_KEY` is required; leave the rest empty to use the defaults.
+`core/settings.py` is the one place the code reads them.
 
 ### 2. Python backend
 
