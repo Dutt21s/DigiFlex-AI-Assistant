@@ -41,7 +41,7 @@ import attachments
 import context_backend
 import tool_policy_backend
 from core.tools import registry, runner, todo, web_fetch
-from core import model_text
+from core import dates, model_text
 import db
 import request_context
 
@@ -832,7 +832,8 @@ def execute_skill(skill_id: str, user_input: str, thread_id: str = "",
                 mentioned = attachments.mentioned_space_files(user_input, attached_files, space_file_names())
             except Exception:
                 logging.getLogger(__name__).warning("Could not list Space files for this skill run", exc_info=True)
-        system_text = attachments.system_prompt_section(attached_files, mentioned) + body
+        # Every skill knows today's date, as chat does (DFX-148).
+        system_text = dates.date_section() + attachments.system_prompt_section(attached_files, mentioned) + body
         system_text += "\n\n" + model_text.PROMPT_RULE   # DFX-143
         if knowledge_sources:
             system_text += (
@@ -1215,6 +1216,35 @@ for _before in _PLATFORM_SKILLS_BEFORE_FILES:
                                     "output_format", "body")},
          "revision": _before.get("revision", 1)})
 del _before
+
+# DFX-148: Web Research called a show from five days earlier "upcoming".
+# Its next revision checks every date it finds against today's (which every
+# skill now gets in its prompt); the shipped one becomes an earlier revision.
+# The line goes before the file-creation line, which stays last (DFX-145).
+DATE_CHECK_INSTRUCTION = (
+    "- For events, releases or schedules, compare every date you find with today's date. Report "
+    "past ones as past (e.g. \"the last show was on …\"), and for upcoming ones search from today "
+    "forward, with the current and next year in your queries. Never call a past event upcoming, "
+    "even if a page still lists it; if nothing upcoming turns up, say so."
+)
+_DATE_CHECK_SKILLS = ("web-research",)
+
+
+def _with_date_check(spec: dict) -> dict:
+    body = spec["body"].rstrip()
+    assert body.endswith(FILE_INSTRUCTION)
+    body = body[:-len(FILE_INSTRUCTION)] + DATE_CHECK_INSTRUCTION + "\n" + FILE_INSTRUCTION
+    return {**spec, "revision": spec.get("revision", 1) + 1, "body": body}
+
+
+for _shipped in _PLATFORM_SKILLS:
+    if _shipped["id"] in _DATE_CHECK_SKILLS:
+        _PLATFORM_SKILL_HISTORY[_shipped["id"]].append(
+            {**{k: _shipped[k] for k in ("tools", "description", "category", "example_prompts",
+                                         "input_requirements", "output_format", "body")},
+             "revision": _shipped["revision"]})
+del _shipped
+_PLATFORM_SKILLS = [_with_date_check(s) if s["id"] in _DATE_CHECK_SKILLS else s for s in _PLATFORM_SKILLS]
 
 # The fields a revision is compared on (besides the instructions).
 _REVISION_FIELDS = ("tools", "description", "category", "example_prompts", "input_requirements", "output_format")

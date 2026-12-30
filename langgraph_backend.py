@@ -4,8 +4,6 @@ from typing import TypedDict, Annotated, Optional, Literal
 from langchain_core.messages import BaseMessage, HumanMessage, AIMessage, RemoveMessage, SystemMessage, ToolMessage
 from langgraph.checkpoint.sqlite import SqliteSaver
 from langgraph.graph.message import add_messages
-from datetime import datetime
-from zoneinfo import ZoneInfo
 import logging
 import re
 import sqlite3
@@ -21,7 +19,7 @@ import db
 import attachments
 from core.tools import ask_user, registry, runner, todo, web_fetch
 from core.settings import get_settings
-from core import model_text, titles
+from core import dates, model_text, titles
 from core.tools.registry import ToolContext
 
 # Chat's tools come from the tool registry (core/tools/specs.py, DFX-75).
@@ -72,8 +70,6 @@ def _prompt_for(tool) -> str:
 
 
 def build_system_prompt(enabled_tools=None, attached_files=None, mentioned_files=()) -> SystemMessage:
-    # The date in the user's time zone, as current_time reports it (DFX-79).
-    today = datetime.now(ZoneInfo(get_settings().timezone)).strftime("%A, %B %d, %Y")
     enabled = enabled_tools if enabled_tools is not None else active_tools()
     names = [t.name for t in enabled]
     # Only tools the user turned off are named as off; a tool that appears
@@ -96,12 +92,8 @@ def build_system_prompt(enabled_tools=None, attached_files=None, mentioned_files
         )
 
     return SystemMessage(content=(
-        f"You are a helpful assistant. Today's date is {today}. "
-        "Your training data has a knowledge cutoff in the past, so for "
-        "anything time-sensitive — current events, recent releases, prices, "
-        "'latest' anything — trust this date over any year you might "
-        "otherwise assume, and build search queries using the actual "
-        "current year above, never an older one from training.\n\n"
+        # Today's date in the user's time zone, shared with skills (DFX-79, DFX-148).
+        "You are a helpful assistant. " + dates.date_section()
         + tools_section +
         "CITATIONS — web_search and retrieve_documents each give you a "
         "ready-made citation tag alongside every piece of content they "
