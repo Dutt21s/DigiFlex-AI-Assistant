@@ -183,14 +183,14 @@ test("DFX-135: a skill's steps are still on its answer after switching chats", a
   await page.getByRole("button", { name: "Send message" }).click();
   await expect(answer(page)).toContainText("No attached files reached the model", { timeout: 30_000 });
   const steps = () => answer(page).locator("details.skill-steps-done");
-  await expect(steps().locator("summary")).toHaveText("Used 1 tool · 1 didn't run");
+  await expect(steps().locator("summary")).toHaveText("Used 1 tool · 1 not allowed");
 
   await page.getByRole("button", { name: /New chat/ }).first().click();
   await expect(page.locator(".chat-message.assistant")).toHaveCount(0);
   await page.getByRole("button", { name: /Kolkata|note/i }).first().click();
 
   await expect(answer(page)).toContainText("No attached files reached the model");
-  await expect(steps().locator("summary")).toHaveText("Used 1 tool · 1 didn't run");
+  await expect(steps().locator("summary")).toHaveText("Used 1 tool · 1 not allowed");
   await steps().locator("summary").click();
   await expect(steps().getByRole("listitem")).toHaveText([/e2e_unlisted_tool/]);
   await expect(steps().getByRole("listitem").first()).toContainText("query: Kolkata concerts");

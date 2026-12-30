@@ -3,8 +3,8 @@ import type { ReasoningStep } from "../types";
 
 // A skill's tool calls as reasoning steps (DFX-115 backend, DFX-121 view).
 // Live while the skill runs; afterwards a collapsed "Used N tools" under the
-// answer. They are not stored, so a reopened chat doesn't show them. The
-// activity panel keeps listing chat-turn tools only.
+// answer. They are saved on the answer, so a reopened chat shows them too
+// (DFX-135). The activity panel keeps listing chat-turn tools only.
 
 const STATUS_LABEL: Record<ReasoningStep["status"], string> = {
   running: "Running",
@@ -51,12 +51,15 @@ export function LiveSkillSteps({ steps }: { steps: ReasoningStep[] }) {
 /** Steps of a finished answer, collapsed. */
 export function SkillStepsSummary({ steps }: { steps: ReasoningStep[] }) {
   if (!steps.length) return null;
-  const failed = steps.filter((s) => s.status === "error" || s.status === "blocked").length;
+  // A failed call ran and went wrong; a blocked one never ran (DFX-149).
+  const failed = steps.filter((s) => s.status === "error").length;
+  const blocked = steps.filter((s) => s.status === "blocked").length;
+  const notes = [failed && `${failed} failed`, blocked && `${blocked} not allowed`].filter(Boolean);
   return (
     <details className="skill-steps skill-steps-done">
       <summary>
         Used {steps.length} {steps.length === 1 ? "tool" : "tools"}
-        {failed ? ` · ${failed} didn't run` : ""}
+        {notes.length ? ` · ${notes.join(", ")}` : ""}
       </summary>
       <StepList steps={steps} />
     </details>
