@@ -41,7 +41,7 @@ async function mockBackend(page: Page) {
 async function expectSteps(page: Page) {
   const answer = page.locator(".chat-message.assistant").filter({ hasText: "Two concerts in January." });
   const summary = answer.locator("details.skill-steps-done");
-  await expect(summary.locator("summary")).toHaveText("Used 3 tools · 1 didn't run");
+  await expect(summary.locator("summary")).toHaveText("Used 3 tools · 1 not allowed");
   await expect(summary.getByRole("listitem").first()).toBeHidden(); // collapsed
   await summary.locator("summary").click();
   const items = summary.getByRole("listitem");

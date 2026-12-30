@@ -83,10 +83,26 @@ test("skill steps appear live, in order, and update their status", async ({ page
   await expect(live).toHaveCount(0);
   const answer = page.locator(".chat-message.assistant").filter({ hasText: "Sales by year are ready." });
   const summary = answer.locator("details.skill-steps-done");
-  await expect(summary.locator("summary")).toHaveText("Used 3 tools · 2 didn't run");
+  await expect(summary.locator("summary")).toHaveText("Used 3 tools · 1 failed, 1 not allowed");
   await expect(summary.getByRole("listitem").first()).toBeHidden(); // collapsed
   await summary.locator("summary").click();
   await expect(summary.getByRole("listitem")).toHaveText([/analyze_data/, /generate_file/, /analyze_data/]);
+});
+
+test("tools that ran and failed are counted as failed, not as \"didn't run\"", async ({ page }) => {
+  // DFX-149: Web Research showed "Used 4 tools · 2 didn't run" for two web_fetch calls a site refused.
+  await setup(page);
+  await send(page, "concerts in Kolkata");
+  await push(page, step(1, "web_search", "done", "query: Kolkata concerts"));
+  await push(page, step(2, "web_fetch", "done", "url: https://example.com/a"));
+  await push(page, step(3, "web_fetch", "error", "url: https://example.com/b"));
+  await push(page, step(4, "web_fetch", "error", "url: https://example.com/c"));
+  await push(page, { type: "token", text: "Two shows found." });
+  await push(page, { type: "done", full_text: "Two shows found.", title: null });
+  await page.evaluate(() => (window as any).__end());
+  const summary = page.locator(".chat-message.assistant").filter({ hasText: "Two shows found." })
+    .locator("details.skill-steps-done summary");
+  await expect(summary).toHaveText("Used 4 tools · 2 failed");
 });
 
 test("an answer without skill steps has no steps section", async ({ page }) => {
